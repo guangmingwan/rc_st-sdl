@@ -6,7 +6,7 @@
 #define NUM_KEYS 18
 
 /* PC and D8 have a full physical keyboard and share the same mapping */
-#if defined(PC) || defined(D8)
+#if defined(PC) || defined(D8) || defined(D2)
 #define FULL_KEYBOARD
 #endif
 

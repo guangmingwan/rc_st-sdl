@@ -82,6 +82,14 @@ package-d8: font ime-data/dict_pinyin.dat
 	cp README.zh-CN.md .build/d88/
 	cp ime-data/dict_pinyin.dat ime-data/LICENSE-2.0.txt ime-data/NOTICE.txt ime-data/README .build/d88/ime-data/
 
+package-d2: font ime-data/dict_pinyin.dat
+	sh build_d2.sh
+	mkdir -p .build/d2/fonts .build/d2/ime-data
+	cp st libst-preload.so .build/d2/
+	cp fonts/unifont.hex fonts/OFL-1.1.txt fonts/COPYING fonts/README.upstream fonts/FONT-NOTICE.txt fonts/README .build/d2/fonts/
+	cp README.zh-CN.md .build/d2/
+	cp ime-data/dict_pinyin.dat ime-data/LICENSE-2.0.txt ime-data/NOTICE.txt ime-data/README .build/d2/ime-data/
+
 IPK_VERSION ?= 0.4.0-1
 ipk-d8: package-d8
 	python3 tools/build_ipk.py --version "${IPK_VERSION}"
@@ -140,4 +148,4 @@ uninstall:
 	@echo removing manual page from ${DESTDIR}${MANPREFIX}/man1
 	@rm -f ${DESTDIR}${MANPREFIX}/man1/st.1
 
-.PHONY: all options clean dist install uninstall font test test-target package-d8 ipk-d8
+.PHONY: all options clean dist install uninstall font test test-target package-d8 ipk-d8 package-d2

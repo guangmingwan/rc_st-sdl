@@ -2838,7 +2838,9 @@ void sdlinit(void)
 	if (!(screen = SDL_SetVideoMode(320, 480, 16, SDL_SWSURFACE | SDL_DOUBLEBUF)))
 	{
 #elif defined(D8)
-	if(!(screen = SDL_SetVideoMode(480, 272, 16, SDL_HWSURFACE | SDL_DOUBLEBUF))) {
+	if(!(screen = SDL_SetVideoMode(480, 272, 16, SDL_HWSURFACE))) {
+#elif defined(D2)
+	if(!(screen = SDL_SetVideoMode(800, 480, 16, SDL_SWSURFACE))) {
 #elif defined(PC)
 	if(!(screen = SDL_SetVideoMode(800, 600, 16, SDL_SWSURFACE))) {
 #else
@@ -3370,7 +3372,9 @@ void cresize(int width, int height)
 	if (!(screen = SDL_SetVideoMode(320, 480, 16, SDL_SWSURFACE | SDL_DOUBLEBUF)))
 	{
 #elif defined(D8)
-	if(!(screen = SDL_SetVideoMode(480, 272, 16, SDL_HWSURFACE | SDL_DOUBLEBUF))) {
+	if(!(screen = SDL_SetVideoMode(480, 272, 16, SDL_HWSURFACE))) {
+#elif defined(D2)
+	if(!(screen = SDL_SetVideoMode(800, 480, 16, SDL_SWSURFACE))) {
 #elif defined(PC)
 	if(!(screen = SDL_SetVideoMode(800, 600, 16, SDL_SWSURFACE))) {
 #else

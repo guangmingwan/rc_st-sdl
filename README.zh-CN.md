@@ -128,6 +128,20 @@ sh build_d8.sh
 这条命令只更新项目根目录的构建产物，不会更新 `.build/d88/`；复制新生成的
 `st` 和 `libst-preload.so`，或再次执行 `make package-d8` 更新整套部署目录。
 
+### WQX D2（800×480）
+
+WQX D2 使用同一套 RetroFW SDL / 中文点阵字库，只是屏幕为 800×480：
+
+```sh
+sh build_d2.sh     # 或 make package-d2（生成 .build/d2/ 部署目录）
+```
+
+`TARGET=d2`（`config_d2.mk`，编译宏 `-DD2`）设置 800×480 视频模式，默认 99×29
+字符网格；全键盘模式、拼音输入、帮助页和字库切换与 D88 相同。部署时把
+`st`、`libst-preload.so`、`fonts/`、`ime-data/` 放到 `/home/apps/st-sdl/`
+（GMenuNX 的 `st.lnk` 指向 `/home/apps/st-sdl/st`）。D2 上 F1–F12 用
+`FN`+`1…0` / `FN`+`PLAY` / `FN`+`STOP`，其余键与 D88 相同。
+
 ## 字体与显示大小
 
 找到字库后，默认启用 8×16 英文 / 16×16 中文点阵模式，适合清晰显示中文。
