@@ -224,3 +224,14 @@ PATH=/opt/retrofw/bin:$PATH make TARGET=d8 CC=mipsel-linux-gcc test-target
 预览保存在 `.build/chinese-preview.bmp`。测试涵盖中英混排、双列占位、行末
 换行、覆盖半个汉字、擦除、插入删除、尺寸变化、光标绘制、随机编辑和字形裁剪。
 这些检查在电脑上运行，设备实机显示仍需按上面的命令验证。
+
+
+## Rust no_std 重写（分支 `wqx-d2-rust`，现为默认终端）
+
+GMenuNX 的「终端」现在运行 `/home/apps/st-sdl/st-rust`（Rust no_std 重写，
+源码在 `rust/`，说明见 `rust/README.md`）：VT 模拟、800×480 帧缓冲、Unifont
+中文宽字符、D2 Keyboard 输入、PTY shell、真彩色/OSC/DSR 应答、拼音输入法
+（复用软浮点 libgooglepinyin）、启动帮助页（F1）、字体切换（Ctrl+Alt+F，
+Unicode 8×16 / Console 6×11 / Embedded 6×8）、`libst-preload.so` 帧缓冲
+移交（队列 key 改为 `/tmp/st-sdl`）。原 C 版 `st` 保留在 `/home/apps/st-sdl/st`
+作为回退，菜单 `st.lnk` 指向 `st-rust`。

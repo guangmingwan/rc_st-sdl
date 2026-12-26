@@ -59,3 +59,11 @@ See the man page for additional details.
 Credits
 -------
 Based on  Aurélien APTEL <aurelien dot aptel at gmail dot com> bt source code.
+
+
+Rust no_std port (branch wqx-d2-rust)
+-------------------------------------
+`st-rust` (in rust/) is now the default terminal on WQX D2 (GMenuNX "终端"
+runs /home/apps/st-sdl/st-rust).  See rust/README.md.  The C `st` binary is
+kept as a fallback.  The libst-preload.so message queue marker path is now
+/tmp/st-sdl (ftok), shared by both implementations.
