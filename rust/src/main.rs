@@ -318,7 +318,7 @@ struct State {
     csi_has: bool,
     csi_inter: bool,
     gfx_charset: bool,
-    osc_buf: [u8; 160],
+    osc_buf: [u8; 1024],
     osc_len: usize,
     utf8: [u8; 4],
     utf8_len: usize,
@@ -2023,9 +2023,11 @@ fn tputc(c: u8) {
                 } else if s.osc_len < s.osc_buf.len() {
                     s.osc_buf[s.osc_len] = c;
                     s.osc_len += 1;
-                } else {
-                    s.esc = EscState::Ground;
                 }
+                /* Overlong OSC: keep consuming until BEL/ST (ignore extra
+                 * bytes) instead of dumping the rest onto the screen. Long
+                 * sequences (systemd OSC 3008 context, OSC 7 cwd, ...) are
+                 * common in modern shell prompts. */
             }
             EscState::OscEsc => {
                 if c == b'\\' {
