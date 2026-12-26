@@ -1695,6 +1695,29 @@ void tdeleteline(int n)
 	tscrollup(term.c.y, n);
 }
 
+/* Map a 24-bit RGB color to the nearest entry of the 256-color palette. */
+static ushort nearest_color(int r, int g, int b)
+{
+	int i;
+	long best = -1;
+	ushort besti = 0;
+
+	for (i = 0; i < 256; i++)
+	{
+		long dr = (long) dc.colors[i].r - r;
+		long dg = (long) dc.colors[i].g - g;
+		long db = (long) dc.colors[i].b - b;
+		long d = dr * dr + dg * dg + db * db;
+
+		if (best < 0 || d < best)
+		{
+			best = d;
+			besti = (ushort) i;
+		}
+	}
+	return besti;
+}
+
 void tsetattr(int *attr, int l)
 {
 	int i;
@@ -1754,6 +1777,16 @@ void tsetattr(int *attr, int l)
 							attr[i]);
 				}
 			}
+			else if (i + 4 < l && attr[i + 1] == 2 &&
+			         BETWEEN(attr[i + 2], 0, 255) &&
+			         BETWEEN(attr[i + 3], 0, 255) &&
+			         BETWEEN(attr[i + 4], 0, 255))
+			{
+				/* 24-bit truecolor: map to nearest palette entry */
+				term.c.attr.fg = nearest_color(attr[i + 2],
+					attr[i + 3], attr[i + 4]);
+				i += 4;
+			}
 			else
 			{
 				fprintf(stderr,
@@ -1778,6 +1811,16 @@ void tsetattr(int *attr, int l)
 							"erresc: bad bgcolor %d\n",
 							attr[i]);
 				}
+			}
+			else if (i + 4 < l && attr[i + 1] == 2 &&
+			         BETWEEN(attr[i + 2], 0, 255) &&
+			         BETWEEN(attr[i + 3], 0, 255) &&
+			         BETWEEN(attr[i + 4], 0, 255))
+			{
+				/* 24-bit truecolor: map to nearest palette entry */
+				term.c.attr.bg = nearest_color(attr[i + 2],
+					attr[i + 3], attr[i + 4]);
+				i += 4;
 			}
 			else
 			{
@@ -1958,6 +2001,20 @@ void csihandle(void)
 	case 'c': /* DA -- Device Attributes */
 		if (csiescseq.arg[0] == 0)
 			ttywrite(VT102ID, sizeof(VT102ID) - 1);
+		break;
+	case 'n': /* DSR -- Device Status Report */
+		if (csiescseq.arg[0] == 6)
+		{
+			char rbuf[32];
+			int rlen = snprintf(rbuf, sizeof rbuf, "\033[%d;%dR",
+				term.c.y + 1, term.c.x + 1);
+			if (rlen > 0)
+				ttywrite(rbuf, (size_t) rlen);
+		}
+		else if (csiescseq.arg[0] == 5)
+		{
+			ttywrite("\033[0n", 4);
+		}
 		break;
 	case 'C': /* CUF -- Cursor <n> Forward */
 	case 'a':
@@ -2161,6 +2218,19 @@ void strhandle(void)
 		case '0':
 		case '1':
 		case '2':
+			/* OSC 10/11 color query: report default fg/bg color */
+			if (p[0] == '1' && (p[1] == '0' || p[1] == '1') &&
+			    p[2] == ';' && p[3] == '?')
+			{
+				const SDL_Color *c = &dc.colors[p[1] == '0' ? defaultfg : defaultbg];
+				char rbuf[64];
+				int rlen = snprintf(rbuf, sizeof rbuf,
+					"\033]%c%c;rgb:%02x%02x/%02x%02x/%02x%02x\007",
+					p[0], p[1], c->r, c->r, c->g, c->g, c->b, c->b);
+				if (rlen > 0)
+					ttywrite(rbuf, (size_t) rlen);
+				break;
+			}
 			/*
 			 * TODO: Handle special chars in string, like umlauts.
 			 */
@@ -2172,7 +2242,22 @@ void strhandle(void)
 		case ';':
 			SDL_WM_SetCaption(strescseq.buf + 1, NULL);
 			break;
-		case '4': /* TODO: Set color (arg0) to "rgb:%hexr/$hexg/$hexb" (arg1) */
+		case '4': /* color query: OSC 4;idx;? */
+			if (p[1] == ';')
+			{
+				char *q = strchr(p + 2, ';');
+				int idx = atoi(p + 2);
+				if (q && q[1] == '?' && BETWEEN(idx, 0, 255))
+				{
+					const SDL_Color *c = &dc.colors[idx];
+					char rbuf[64];
+					int rlen = snprintf(rbuf, sizeof rbuf,
+						"\033]4;%d;rgb:%02x%02x/%02x%02x/%02x%02x\007",
+						idx, c->r, c->r, c->g, c->g, c->b, c->b);
+					if (rlen > 0)
+						ttywrite(rbuf, (size_t) rlen);
+				}
+			}
 			break;
 		default:
 			fprintf(stderr, "erresc: unknown str ");
@@ -3348,6 +3433,18 @@ void kpress(SDL_Event *ev)
 				if (meta && len == 1)
 					ttywrite("\033", 1);
 				ttywrite(buf, len);
+			}
+			else if (meta && ksym >= 32 && ksym < 127)
+			{
+				/* Alt+<printable>: SDL reports unicode 0 for the Alt
+				 * keymap; forward as ESC + char like xterm so
+				 * Alt+<letter> menus (MS Edit, etc.) work. */
+				char c = (char) ksym;
+				if ((e->keysym.mod & KMOD_SHIFT) && c >= 'a' && c <= 'z')
+					c -= 'a' - 'A';
+				buf[0] = '\033';
+				buf[1] = c;
+				ttywrite(buf, 2);
 			}
 			break;
 		}
