@@ -38,8 +38,15 @@ Implemented so far:
 - `--pinyin-test` opens the dictionary and prints candidates for "nihao"
   (device: total=62, 0 你好 1 你 2 拟 3 尼 4 呢)
 
+- Font switching (Ctrl+Alt+F): unicode 8x16 (100x30) <-> console 6x11
+  (133x43) <-> embedded 6x8 (133x60); dynamic grid resize preserving
+  content, PTY winsize update, overlays use the active font
+- libst-preload.so handoff: SysV message queue (same key/ABI as C) so an
+  SDL child launched inside the terminal can ask it to release the
+  framebuffer and restore it afterwards; LD_PRELOAD is set for children
+- `--selftest-font BMP` renders the console 6x11 font test page
+
 Not ported yet:
 
-- Mouse/touch selection & clipboard, font switching (unifont/console/
-  embedded), on-screen keyboard
-- libst-preload.so handoff message queue
+- Mouse/touch selection (copy only; the C version's paste is TODO too),
+  on-screen keyboard (physical D2 keyboard is used)

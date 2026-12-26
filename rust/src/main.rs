@@ -13,12 +13,17 @@ use core::panic::PanicInfo;
 use core::ptr;
 use libc::{c_char, c_int, c_uint, c_void};
 
-const ROWS: usize = 30;
-const COLS: usize = 100;
-const CELL_W: usize = 8;
-const CELL_H: usize = 16;
+const MAX_COLS: usize = 133;
+const MAX_ROWS: usize = 60;
 const FB_W: usize = 800;
 const FB_H: usize = 480;
+
+/* Font kinds (same order as C font.h). */
+const FONT_EMBEDDED: u8 = 0;
+const FONT_CONSOLE: u8 = 1;
+const FONT_UNICODE: u8 = 2;
+
+mod tables;
 
 /* Glyph mode bits (same as C). */
 const ATTR_REVERSE: u16 = 1;
@@ -165,9 +170,9 @@ const BLANK: Cell = Cell {
     bg: DEFAULT_BG,
 };
 
-static mut MAIN: [[Cell; COLS]; ROWS] = [[BLANK; COLS]; ROWS];
-static mut ALT: [[Cell; COLS]; ROWS] = [[BLANK; COLS]; ROWS];
-static mut DIRTY: [[bool; COLS]; ROWS] = [[false; COLS]; ROWS];
+static mut MAIN: [[Cell; MAX_COLS]; MAX_ROWS] = [[BLANK; MAX_COLS]; MAX_ROWS];
+static mut ALT: [[Cell; MAX_COLS]; MAX_ROWS] = [[BLANK; MAX_COLS]; MAX_ROWS];
+static mut DIRTY: [[bool; MAX_COLS]; MAX_ROWS] = [[false; MAX_COLS]; MAX_ROWS];
 static mut CANVAS: [u16; FB_W * FB_H] = [0; FB_W * FB_H];
 static mut PAL565: [u16; 258] = [0; 258];
 
@@ -296,7 +301,12 @@ struct State {
     cursor_hidden: bool,
     alt_active: bool,
     modes: u32,
-    tabs: [bool; COLS],
+    tabs: [bool; MAX_COLS],
+    font: u8,
+    cols: usize,
+    rows: usize,
+    cell_w: usize,
+    cell_h: usize,
 
     esc: EscState,
     csi_priv: u8,
@@ -332,6 +342,7 @@ struct State {
     input_fd: c_int,
     iofd: c_int,
     child: i32,
+    qid: c_int,
 
     /* IME / help overlay */
     ime_ok: bool,
@@ -377,6 +388,173 @@ unsafe fn st() -> &'static mut State {
     &mut *ST_PTR
 }
 
+fn ncols() -> usize {
+    unsafe { st().cols }
+}
+fn nrows() -> usize {
+    unsafe { st().rows }
+}
+fn cell_w() -> usize {
+    unsafe { st().cell_w }
+}
+fn cell_h() -> usize {
+    unsafe { st().cell_h }
+}
+
+fn font_cw(font: u8) -> usize {
+    match font {
+        FONT_UNICODE => 8,
+        _ => 6,
+    }
+}
+fn font_ch(font: u8) -> usize {
+    match font {
+        FONT_UNICODE => 16,
+        FONT_CONSOLE => 11,
+        _ => 8,
+    }
+}
+fn font_line_h(font: u8) -> i32 {
+    font_ch(font) as i32
+}
+
+unsafe fn copy_grid_flat(
+    src: *mut Cell,
+    dst: *mut Cell,
+    tmp: *mut Cell,
+    old_cols: usize,
+    old_rows: usize,
+    new_cols: usize,
+    new_rows: usize,
+    slide: usize,
+) {
+    for i in 0..(MAX_COLS * MAX_ROWS) {
+        *tmp.add(i) = BLANK;
+    }
+    let avail = old_rows.saturating_sub(slide);
+    let cr = avail.min(new_rows);
+    let cc = old_cols.min(new_cols);
+    for y in 0..cr {
+        for x in 0..cc {
+            *tmp.add(y * MAX_COLS + x) = *src.add((slide + y) * MAX_COLS + x);
+        }
+    }
+    for i in 0..(MAX_COLS * MAX_ROWS) {
+        *dst.add(i) = *tmp.add(i);
+    }
+}
+
+unsafe fn tty_set_winsize() {
+    let s = st();
+    if s.cmdfd >= 0 {
+        let ws = libc::winsize {
+            ws_row: s.rows as u16,
+            ws_col: s.cols as u16,
+            ws_xpixel: (s.cols * s.cell_w).min(65535) as u16,
+            ws_ypixel: (s.rows * s.cell_h).min(65535) as u16,
+        };
+        libc::ioctl(s.cmdfd, libc::TIOCSWINSZ, &ws);
+    }
+}
+
+unsafe fn resize_grid(new_cols: usize, new_rows: usize, new_font: u8) {
+    let s = st();
+    let old_cols = s.cols;
+    let old_rows = s.rows;
+    let mut slide = 0usize;
+    if s.cy >= new_rows as i32 {
+        slide = (s.cy - new_rows as i32 + 1) as usize;
+    }
+    let cells = MAX_COLS * MAX_ROWS;
+    let tmp = libc::malloc(cells * core::mem::size_of::<Cell>()) as *mut Cell;
+    if !tmp.is_null() {
+        copy_grid_flat(
+            ptr::addr_of_mut!(MAIN) as *mut Cell,
+            ptr::addr_of_mut!(MAIN) as *mut Cell,
+            tmp,
+            old_cols,
+            old_rows,
+            new_cols,
+            new_rows,
+            slide,
+        );
+        copy_grid_flat(
+            ptr::addr_of_mut!(ALT) as *mut Cell,
+            ptr::addr_of_mut!(ALT) as *mut Cell,
+            tmp,
+            old_cols,
+            old_rows,
+            new_cols,
+            new_rows,
+            slide,
+        );
+        libc::free(tmp as *mut c_void);
+    }
+    if slide > 0 {
+        s.cy -= slide as i32;
+    }
+    if s.cy >= new_rows as i32 {
+        s.cy = new_rows as i32 - 1;
+    }
+    if s.cy < 0 {
+        s.cy = 0;
+    }
+    if s.cx >= new_cols as i32 {
+        s.cx = new_cols as i32 - 1;
+    }
+    if s.cx < 0 {
+        s.cx = 0;
+    }
+    s.cols = new_cols;
+    s.rows = new_rows;
+    s.font = new_font;
+    s.cell_w = font_cw(new_font);
+    s.cell_h = font_ch(new_font);
+    s.top = 0;
+    s.bot = new_rows as i32 - 1;
+    s.wrapnext = false;
+    tabs_init(s);
+    s.ov_valid = false;
+    s.last_cur_valid = false;
+    mark_all();
+}
+
+fn set_font(new_font: u8) {
+    unsafe {
+        let s = st();
+        let mut f = new_font;
+        if f == FONT_UNICODE && (ptr::addr_of!(FONT) as *const Font).read().bmp.is_null() {
+            f = FONT_CONSOLE;
+        }
+        let nw = FB_W / font_cw(f);
+        let nh = FB_H / font_ch(f);
+        resize_grid(nw, nh, f);
+        tty_set_winsize();
+        ptr::write_bytes(ptr::addr_of_mut!(CANVAS) as *mut u16, 0, FB_W * FB_H);
+        fb_fill_black();
+        render_all();
+    }
+}
+
+fn toggle_font() {
+    unsafe {
+        let f = st().font;
+        let unicode_ok = !(ptr::addr_of!(FONT) as *const Font).read().bmp.is_null();
+        let nf = match f {
+            FONT_UNICODE => FONT_CONSOLE,
+            FONT_CONSOLE => FONT_EMBEDDED,
+            _ => {
+                if unicode_ok {
+                    FONT_UNICODE
+                } else {
+                    FONT_CONSOLE
+                }
+            }
+        };
+        set_font(nf);
+    }
+}
+
 const MODE_WRAP: u32 = 1;
 const MODE_INSERT: u32 = 2;
 const MODE_APPKEYPAD: u32 = 4;
@@ -392,11 +570,17 @@ impl State {
         s.attr = Attr::new();
         s.saved = (0, 0, Attr::new());
         s.alt_saved = (0, 0, Attr::new());
+        s.font = FONT_UNICODE;
+        s.cols = 100;
+        s.rows = 30;
+        s.cell_w = 8;
+        s.cell_h = 16;
         s.fb_fd = -1;
         s.console_tty_fd = -1;
         s.cmdfd = -1;
         s.input_fd = -1;
         s.iofd = -1;
+        s.qid = -1;
         s.last_cur_valid = false;
         s.ime_punct = true;
         s.show_help = true;
@@ -667,35 +851,35 @@ fn font_glyph(u: u32) -> (*const u8, usize) {
 /* ------------------------------------------------------------------ */
 
 unsafe fn mark(x: usize, y: usize) {
-    if x < COLS && y < ROWS {
-        (*(ptr::addr_of_mut!(DIRTY) as *mut [[bool; COLS]; ROWS]))[y][x] = true;
+    if x < ncols() && y < nrows() {
+        (*(ptr::addr_of_mut!(DIRTY) as *mut [[bool; MAX_COLS]; MAX_ROWS]))[y][x] = true;
     }
 }
 
 unsafe fn mark_all() {
-    let d = ptr::addr_of_mut!(DIRTY) as *mut [[bool; COLS]; ROWS];
-    for y in 0..ROWS {
-        for x in 0..COLS {
+    let d = ptr::addr_of_mut!(DIRTY) as *mut [[bool; MAX_COLS]; MAX_ROWS];
+    for y in 0..nrows() {
+        for x in 0..ncols() {
             (*d)[y][x] = true;
         }
     }
 }
 
 unsafe fn mark_row(y: i32) {
-    if y < 0 || y >= ROWS as i32 {
+    if y < 0 || y >= nrows() as i32 {
         return;
     }
-    let d = ptr::addr_of_mut!(DIRTY) as *mut [[bool; COLS]; ROWS];
-    for x in 0..COLS {
+    let d = ptr::addr_of_mut!(DIRTY) as *mut [[bool; MAX_COLS]; MAX_ROWS];
+    for x in 0..ncols() {
         (*d)[y as usize][x] = true;
     }
 }
 
-unsafe fn grid() -> *mut [[Cell; COLS]; ROWS] {
+unsafe fn grid() -> *mut [[Cell; MAX_COLS]; MAX_ROWS] {
     if st().alt_active {
-        ptr::addr_of_mut!(ALT) as *mut [[Cell; COLS]; ROWS]
+        ptr::addr_of_mut!(ALT) as *mut [[Cell; MAX_COLS]; MAX_ROWS]
     } else {
-        ptr::addr_of_mut!(MAIN) as *mut [[Cell; COLS]; ROWS]
+        ptr::addr_of_mut!(MAIN) as *mut [[Cell; MAX_COLS]; MAX_ROWS]
     }
 }
 
@@ -711,7 +895,7 @@ unsafe fn set_cell(x: usize, y: usize, c: Cell) {
 unsafe fn mark_cell_wide(x: usize, y: usize) {
     let c = cell_at(x, y);
     mark(x, y);
-    if c.mode & ATTR_WIDE != 0 && x + 1 < COLS {
+    if c.mode & ATTR_WIDE != 0 && x + 1 < ncols() {
         mark(x + 1, y);
     }
     if c.mode & ATTR_WDUMMY != 0 && x > 0 {
@@ -721,19 +905,19 @@ unsafe fn mark_cell_wide(x: usize, y: usize) {
 
 unsafe fn clear_row(y: usize) {
     let g = grid();
-    for x in 0..COLS {
+    for x in 0..ncols() {
         (*g)[y][x] = BLANK;
     }
     mark_row(y as i32);
 }
 
 unsafe fn clear_cells(x1: i32, y: i32, x2: i32) {
-    if y < 0 || y >= ROWS as i32 {
+    if y < 0 || y >= nrows() as i32 {
         return;
     }
     let g = grid();
     let mut x = x1.max(0);
-    let end = x2.min(COLS as i32 - 1);
+    let end = x2.min(ncols() as i32 - 1);
     while x <= end {
         (*g)[y as usize][x as usize] = BLANK;
         mark(x as usize, y as usize);
@@ -744,8 +928,8 @@ unsafe fn clear_cells(x1: i32, y: i32, x2: i32) {
 fn tmoveto(x: i32, y: i32) {
     unsafe {
         let s = st();
-        s.cx = x.max(0).min(COLS as i32 - 1);
-        s.cy = y.max(0).min(ROWS as i32 - 1);
+        s.cx = x.max(0).min(ncols() as i32 - 1);
+        s.cy = y.max(0).min(nrows() as i32 - 1);
         s.wrapnext = false;
     }
 }
@@ -766,7 +950,7 @@ fn scroll_up(n: i32) {
             (*g)[y] = (*g)[y + n];
         }
         for y in (bot + 1 - n)..=bot {
-            for x in 0..COLS {
+            for x in 0..ncols() {
                 (*g)[y][x] = BLANK;
             }
         }
@@ -794,7 +978,7 @@ fn scroll_down(n: i32) {
             y -= 1;
         }
         for y in top..(top + n) {
-            for x in 0..COLS {
+            for x in 0..ncols() {
                 (*g)[y][x] = BLANK;
             }
         }
@@ -811,7 +995,7 @@ fn linefeed() {
         let y = s.cy;
         if y == s.bot {
             scroll_up(1);
-        } else if y < ROWS as i32 - 1 {
+        } else if y < nrows() as i32 - 1 {
             s.cy = y + 1;
         }
     }
@@ -831,7 +1015,7 @@ fn reverse_index() {
 }
 
 fn tabs_init(s: &mut State) {
-    for i in 0..COLS {
+    for i in 0..MAX_COLS {
         s.tabs[i] = i > 0 && i % TABSPACES == 0;
     }
 }
@@ -844,16 +1028,16 @@ fn treset() {
         s.attr = Attr::new();
         s.saved = (0, 0, Attr::new());
         s.top = 0;
-        s.bot = ROWS as i32 - 1;
+        s.bot = nrows() as i32 - 1;
         s.wrapnext = false;
         s.cursor_hidden = false;
         s.alt_active = false;
         s.modes = MODE_WRAP;
         tabs_init(s);
-        for y in 0..ROWS {
-            for x in 0..COLS {
-                (*(ptr::addr_of_mut!(MAIN) as *mut [[Cell; COLS]; ROWS]))[y][x] = BLANK;
-                (*(ptr::addr_of_mut!(ALT) as *mut [[Cell; COLS]; ROWS]))[y][x] = BLANK;
+        for y in 0..nrows() {
+            for x in 0..ncols() {
+                (*(ptr::addr_of_mut!(MAIN) as *mut [[Cell; MAX_COLS]; MAX_ROWS]))[y][x] = BLANK;
+                (*(ptr::addr_of_mut!(ALT) as *mut [[Cell; MAX_COLS]; MAX_ROWS]))[y][x] = BLANK;
             }
         }
         mark_all();
@@ -872,12 +1056,12 @@ fn put_char(u: u32) {
             }
         }
         let w = unicode_width(u) as i32;
-        if w == 2 && s.cx >= COLS as i32 - 1 {
+        if w == 2 && s.cx >= ncols() as i32 - 1 {
             if s.modes & MODE_WRAP != 0 {
                 s.cx = 0;
                 linefeed();
             } else {
-                s.cx = COLS as i32 - 2;
+                s.cx = ncols() as i32 - 2;
             }
         }
         let x = s.cx.max(0) as usize;
@@ -887,7 +1071,7 @@ fn put_char(u: u32) {
         if s.modes & MODE_INSERT != 0 {
             /* Shift rest of the line right by w cells. */
             let g = grid();
-            let mut i = COLS as i32 - 1;
+            let mut i = ncols() as i32 - 1;
             while i >= x as i32 + w {
                 (*g)[y][i as usize] = (*g)[y][(i - w) as usize];
                 i -= 1;
@@ -907,16 +1091,16 @@ fn put_char(u: u32) {
                 mark(x - 1, y);
             }
         }
-        if old.mode & ATTR_WIDE != 0 && x + 1 < COLS {
+        if old.mode & ATTR_WIDE != 0 && x + 1 < ncols() {
             let p = (*grid())[y][x + 1];
             if p.mode & ATTR_WDUMMY != 0 {
                 (*grid())[y][x + 1] = BLANK;
                 mark(x + 1, y);
             }
         }
-        if w == 2 && x + 1 < COLS {
+        if w == 2 && x + 1 < ncols() {
             let nxt = (*grid())[y][x + 1];
-            if nxt.mode & ATTR_WIDE != 0 && x + 2 < COLS {
+            if nxt.mode & ATTR_WIDE != 0 && x + 2 < ncols() {
                 if (*grid())[y][x + 2].mode & ATTR_WDUMMY != 0 {
                     (*grid())[y][x + 2] = BLANK;
                     mark(x + 2, y);
@@ -931,7 +1115,7 @@ fn put_char(u: u32) {
             bg: attr.bg,
         };
         mark(x, y);
-        if w == 2 && x + 1 < COLS {
+        if w == 2 && x + 1 < ncols() {
             (*grid())[y][x + 1] = Cell {
                 ch: 0,
                 mode: ATTR_WDUMMY,
@@ -943,8 +1127,8 @@ fn put_char(u: u32) {
         s.last_ch = u;
 
         let nx = s.cx + w;
-        if nx >= COLS as i32 {
-            s.cx = COLS as i32 - 1;
+        if nx >= ncols() as i32 {
+            s.cx = ncols() as i32 - 1;
             if s.modes & MODE_WRAP != 0 {
                 s.wrapnext = true;
             }
@@ -1082,12 +1266,12 @@ fn csi_dispatch(s: &mut State, fin: u8) {
             let y = s.cy as usize;
             unsafe {
                 let g = grid();
-                let mut i = COLS as i32 - 1;
+                let mut i = ncols() as i32 - 1;
                 while i >= x as i32 + n {
                     (*g)[y][i as usize] = (*g)[y][(i - n) as usize];
                     i -= 1;
                 }
-                for i in x..((x + n as usize).min(COLS)) {
+                for i in x..((x + n as usize).min(ncols())) {
                     (*g)[y][i] = BLANK;
                 }
                 mark_row(y as i32);
@@ -1122,8 +1306,8 @@ fn csi_dispatch(s: &mut State, fin: u8) {
             unsafe {
                 match n {
                     0 => {
-                        clear_cells(cx, cy, COLS as i32 - 1);
-                        for y in (cy + 1)..ROWS as i32 {
+                        clear_cells(cx, cy, ncols() as i32 - 1);
+                        for y in (cy + 1)..nrows() as i32 {
                             clear_row(y as usize);
                         }
                     }
@@ -1134,7 +1318,7 @@ fn csi_dispatch(s: &mut State, fin: u8) {
                         clear_cells(0, cy, cx);
                     }
                     _ => {
-                        for y in 0..ROWS {
+                        for y in 0..nrows() {
                             clear_row(y);
                         }
                     }
@@ -1147,9 +1331,9 @@ fn csi_dispatch(s: &mut State, fin: u8) {
             let cy = s.cy;
             unsafe {
                 match n {
-                    0 => clear_cells(cx, cy, COLS as i32 - 1),
+                    0 => clear_cells(cx, cy, ncols() as i32 - 1),
                     1 => clear_cells(0, cy, cx),
-                    _ => clear_cells(0, cy, COLS as i32 - 1),
+                    _ => clear_cells(0, cy, ncols() as i32 - 1),
                 }
             }
         }
@@ -1186,8 +1370,8 @@ fn csi_dispatch(s: &mut State, fin: u8) {
             let y = s.cy as usize;
             unsafe {
                 let g = grid();
-                for i in x..COLS {
-                    (*g)[y][i] = if i + n < COLS { (*g)[y][i + n] } else { BLANK };
+                for i in x..ncols() {
+                    (*g)[y][i] = if i + n < ncols() { (*g)[y][i + n] } else { BLANK };
                 }
                 mark_row(y as i32);
             }
@@ -1199,7 +1383,7 @@ fn csi_dispatch(s: &mut State, fin: u8) {
             let y = s.cy as usize;
             unsafe {
                 let g = grid();
-                for i in x..(x + n).min(COLS) {
+                for i in x..(x + n).min(ncols()) {
                     (*g)[y][i] = BLANK;
                 }
                 mark_row(y as i32);
@@ -1223,9 +1407,9 @@ fn csi_dispatch(s: &mut State, fin: u8) {
         b'g' => {
             let n = if narg > 0 { s.csi_args[0] } else { 0 };
             match n {
-                0 => s.tabs[(s.cx.max(0) as usize).min(COLS - 1)] = false,
+                0 => s.tabs[(s.cx.max(0) as usize).min(ncols() - 1)] = false,
                 3 => {
-                    for i in 0..COLS {
+                    for i in 0..ncols() {
                         s.tabs[i] = false;
                     }
                 }
@@ -1273,8 +1457,8 @@ fn csi_dispatch(s: &mut State, fin: u8) {
                                     s.alt_active = true;
                                     if a == 1047 {
                                         unsafe {
-                                            for y in 0..ROWS {
-                                                for x in 0..COLS {
+                                            for y in 0..nrows() {
+                                                for x in 0..ncols() {
                                                     (*grid())[y][x] = BLANK;
                                                 }
                                             }
@@ -1302,8 +1486,8 @@ fn csi_dispatch(s: &mut State, fin: u8) {
                                 if !s.alt_active {
                                     s.alt_active = true;
                                     unsafe {
-                                        for y in 0..ROWS {
-                                            for x in 0..COLS {
+                                        for y in 0..nrows() {
+                                            for x in 0..ncols() {
                                                 (*grid())[y][x] = BLANK;
                                             }
                                         }
@@ -1388,15 +1572,15 @@ fn csi_dispatch(s: &mut State, fin: u8) {
         }
         b'r' => {
             let top = csi_arg(s, 0, 1) - 1;
-            let bot = csi_arg(s, 1, ROWS as i32) - 1;
-            let top = top.max(0).min(ROWS as i32 - 1);
-            let bot = bot.max(0).min(ROWS as i32 - 1);
+            let bot = csi_arg(s, 1, nrows() as i32) - 1;
+            let top = top.max(0).min(nrows() as i32 - 1);
+            let bot = bot.max(0).min(nrows() as i32 - 1);
             if top < bot {
                 s.top = top;
                 s.bot = bot;
             } else {
                 s.top = 0;
-                s.bot = ROWS as i32 - 1;
+                s.bot = nrows() as i32 - 1;
             }
             tmoveto(0, 0);
         }
@@ -1642,7 +1826,7 @@ fn tputc(c: u8) {
                         s.esc = EscState::Ground;
                     }
                     b'H' => {
-                        s.tabs[(s.cx.max(0) as usize).min(COLS - 1)] = true;
+                        s.tabs[(s.cx.max(0) as usize).min(ncols() - 1)] = true;
                         s.esc = EscState::Ground;
                     }
                     b'c' => {
@@ -1832,11 +2016,11 @@ fn control_char(c: u8) {
                 }
             }
             0x09 => {
-                let mut x = (s.cx.max(0) as usize).min(COLS - 1);
+                let mut x = (s.cx.max(0) as usize).min(ncols() - 1);
                 loop {
                     x += 1;
-                    if x >= COLS {
-                        x = COLS - 1;
+                    if x >= ncols() {
+                        x = ncols() - 1;
                         break;
                     }
                     if s.tabs[x] {
@@ -2268,63 +2452,103 @@ unsafe fn canvas_fill(x: i32, y: i32, w: i32, h: i32, color: u16) {
     }
 }
 
-unsafe fn canvas_text(text: &[u8], orig_x: i32, orig_y: i32, color: u16) {
+unsafe fn canvas_text(text: &[u8], orig_x: i32, orig_y: i32, color: u16, font: u8) {
     let mut x = orig_x;
     let mut y = orig_y;
     let mut i = 0usize;
+    let fw = font_cw(font) as i32;
+    let fh = font_ch(font) as i32;
     while i < text.len() {
         let (u, n) = decode_utf8(&text[i..]);
         i += n;
         if u == b'\n' as u32 {
             x = orig_x;
-            y += CELL_H as i32;
+            y += font_line_h(font);
             continue;
         }
         if u == b'\r' as u32 {
             continue;
         }
-        let w = (unicode_width(u) * CELL_W) as i32;
-        let (bmp, sw) = font_glyph(u);
+        let w = (unicode_width(u) as i32) * fw;
         let canvas = ptr::addr_of_mut!(CANVAS) as *mut u16;
-        if !bmp.is_null() && sw != 0 {
-            let rows = sw / 8;
-            for gy in 0..CELL_H as i32 {
+        if font == FONT_UNICODE || u >= 0x80 {
+            let (bmp, sw) = font_glyph(u);
+            if !bmp.is_null() && sw != 0 {
+                let rows = sw / 8;
+                for gy in 0..fh {
+                    let py = y + gy;
+                    if py < 0 || py >= FB_H as i32 {
+                        continue;
+                    }
+                    let sy = (gy as usize) * 16 / (fh as usize);
+                    let row = canvas.add((py as usize) * FB_W);
+                    for gx in 0..w {
+                        let px = x + gx;
+                        if px < 0 || px >= FB_W as i32 {
+                            continue;
+                        }
+                        let sx = (gx as usize) * sw / (w as usize);
+                        let byte = *bmp.add(sy * rows + sx / 8);
+                        if byte & (0x80 >> (sx % 8)) != 0 {
+                            *row.add(px as usize) = color;
+                        }
+                    }
+                }
+            } else {
+                for gy in 0..fh {
+                    let py = y + gy;
+                    if py < 0 || py >= FB_H as i32 {
+                        continue;
+                    }
+                    let row = canvas.add((py as usize) * FB_W);
+                    for gx in 0..w {
+                        let px = x + gx;
+                        if px < 0 || px >= FB_W as i32 {
+                            continue;
+                        }
+                        let ink = gx > 0
+                            && gx < w - 1
+                            && gy > 0
+                            && gy < fh - 1
+                            && (gx == 1 || gx == w - 2 || gy == 1 || gy == fh - 2);
+                        if ink {
+                            *row.add(px as usize) = color;
+                        }
+                    }
+                }
+            }
+        } else if font == FONT_CONSOLE {
+            let g = &tables::CONSOLE_FONT[((u as usize) & 0xff) * 11..][..11];
+            for gy in 0..fh.min(11) {
                 let py = y + gy;
                 if py < 0 || py >= FB_H as i32 {
                     continue;
                 }
                 let row = canvas.add((py as usize) * FB_W);
-                for gx in 0..w {
+                for gx in 0..w.min(6) {
                     let px = x + gx;
                     if px < 0 || px >= FB_W as i32 {
                         continue;
                     }
-                    let sx = (gx as usize) * sw / (w as usize);
-                    let byte = *bmp.add((gy as usize) * rows + sx / 8);
-                    if byte & (0x80 >> (sx % 8)) != 0 {
+                    if g[gy as usize] & (0x80 >> gx) != 0 {
                         *row.add(px as usize) = color;
                     }
                 }
             }
         } else {
-            /* missing glyph box */
-            for gy in 0..CELL_H as i32 {
+            let g = &tables::EMBEDDED_FONT[((u as usize) & 0x7f) * 8..][..8];
+            for gy in 0..fh.min(6) {
                 let py = y + gy;
                 if py < 0 || py >= FB_H as i32 {
                     continue;
                 }
                 let row = canvas.add((py as usize) * FB_W);
-                for gx in 0..w {
+                for gx in 0..w.min(6) {
                     let px = x + gx;
                     if px < 0 || px >= FB_W as i32 {
                         continue;
                     }
-                    let ink = gx > 0
-                        && gx < w - 1
-                        && gy > 0
-                        && gy < CELL_H as i32 - 1
-                        && (gx == 1 || gx == w - 2 || gy == 1 || gy == CELL_H as i32 - 2);
-                    if ink {
+                    if g[gy as usize] & (0x80 >> gx) != 0 {
                         *row.add(px as usize) = color;
                     }
                 }
@@ -2334,16 +2558,17 @@ unsafe fn canvas_text(text: &[u8], orig_x: i32, orig_y: i32, color: u16) {
     }
 }
 
-fn text_width(text: &[u8]) -> i32 {
+fn text_width(text: &[u8], font: u8) -> i32 {
     let mut w = 0i32;
     let mut i = 0usize;
+    let fw = font_cw(font) as i32;
     while i < text.len() {
         let (u, n) = decode_utf8(&text[i..]);
         i += n;
         if u == b'\n' as u32 || u == b'\r' as u32 {
             continue;
         }
-        w += (unicode_width(u) * CELL_W) as i32;
+        w += (unicode_width(u) as i32) * fw;
     }
     w
 }
@@ -2354,7 +2579,7 @@ fn cstr_slice(buf: &[u8]) -> &[u8] {
 }
 
 /* Truncate UTF-8 text to max_w pixels, appending "…" like ime.c fit(). */
-fn fit_text(src: &[u8], max_w: i32, out: &mut [u8]) -> usize {
+fn fit_text(src: &[u8], max_w: i32, out: &mut [u8], font: u8) -> usize {
     let mut len = src.len();
     if len >= out.len() {
         len = out.len() - 1;
@@ -2364,7 +2589,7 @@ fn fit_text(src: &[u8], max_w: i32, out: &mut [u8]) -> usize {
     }
     out[..len].copy_from_slice(&src[..len]);
     out[len] = 0;
-    if text_width(&out[..len]) <= max_w {
+    if text_width(&out[..len], font) <= max_w {
         return len;
     }
     while len > 0 {
@@ -2373,7 +2598,7 @@ fn fit_text(src: &[u8], max_w: i32, out: &mut [u8]) -> usize {
             len -= 1;
         }
         out[len] = 0;
-        if text_width(&out[..len]) + 8 <= max_w {
+        if text_width(&out[..len], font) + 8 <= max_w {
             break;
         }
     }
@@ -2418,15 +2643,15 @@ fn ime_panel_rect() -> Option<(i32, i32, i32, i32)> {
             return None;
         }
         let max_w = FB_W as i32 - 8;
-        let cur_x = s.cx.max(0) * CELL_W as i32;
-        let cur_y = s.cy.max(0) * CELL_H as i32;
+        let cur_x = s.cx.max(0) * cell_w() as i32;
+        let cur_y = s.cy.max(0) * cell_h() as i32;
         if s.ime_len == 0 || s.ime_error {
             let label: &[u8] = if s.ime_error {
                 b"Pinyin dictionary unavailable"
             } else {
                 "拼音   Shift 中/英".as_bytes()
             };
-            let mut pw = 40 + text_width(label);
+            let mut pw = 40 + text_width(label, FONT_UNICODE);
             if pw > max_w {
                 pw = max_w;
             }
@@ -2438,7 +2663,7 @@ fn ime_panel_rect() -> Option<(i32, i32, i32, i32)> {
             if x < 4 {
                 x = 4;
             }
-            let mut y = cur_y + CELL_H as i32 + 2;
+            let mut y = cur_y + cell_h() as i32 + 2;
             if y + ph > FB_H as i32 - 4 {
                 y = cur_y - ph - 2;
             }
@@ -2453,18 +2678,18 @@ fn ime_panel_rect() -> Option<(i32, i32, i32, i32)> {
         let mut sum = 0i32;
         for i in 0..s.ime_visible as usize {
             let mut cand = [0u8; TEXT_MAX];
-            fit_text(cstr_slice(&s.ime_cands[i]), max_w / 2 - 40, &mut cand);
+            fit_text(cstr_slice(&s.ime_cands[i]), max_w / 2 - 40, &mut cand, FONT_UNICODE);
             let clen = cstr_slice(&cand).len();
             entries[i][0] = b'1' + i as u8;
             entries[i][1] = b' ';
             let cp = clen.min(TEXT_MAX - 3);
             entries[i][2..2 + cp].copy_from_slice(&cand[..cp]);
             entries[i][2 + cp] = 0;
-            widths[i] = text_width(cstr_slice(&entries[i])) + 16;
+            widths[i] = text_width(cstr_slice(&entries[i]), FONT_UNICODE) + 16;
             sum += widths[i];
         }
         let mut pw = sum + 12;
-        let preedit_w = 44 + text_width(cstr_slice(&s.ime_preedit));
+        let preedit_w = 44 + text_width(cstr_slice(&s.ime_preedit), FONT_UNICODE);
         if pw < preedit_w {
             pw = preedit_w;
         }
@@ -2491,7 +2716,7 @@ fn ime_panel_rect() -> Option<(i32, i32, i32, i32)> {
         if x < 4 {
             x = 4;
         }
-        let mut y = cur_y + CELL_H as i32 + 2;
+        let mut y = cur_y + cell_h() as i32 + 2;
         if y + ph > FB_H as i32 - 4 {
             y = cur_y - ph - 2;
         }
@@ -2517,8 +2742,8 @@ unsafe fn draw_ime_overlay() {
     let gray = rgb(205, 210, 218);
     let muted = rgb(105, 113, 125);
     let max_w = FB_W as i32 - 8;
-    let cur_x = s.cx.max(0) * CELL_W as i32;
-    let cur_y = s.cy.max(0) * CELL_H as i32;
+    let cur_x = s.cx.max(0) * cell_w() as i32;
+    let cur_y = s.cy.max(0) * cell_h() as i32;
 
     if s.ime_len == 0 || s.ime_error {
         let label: &[u8] = if s.ime_error {
@@ -2526,7 +2751,7 @@ unsafe fn draw_ime_overlay() {
         } else {
             "拼音   Shift 中/英".as_bytes()
         };
-        let mut pw = 40 + text_width(label);
+        let mut pw = 40 + text_width(label, FONT_UNICODE);
         if pw > max_w {
             pw = max_w;
         }
@@ -2538,7 +2763,7 @@ unsafe fn draw_ime_overlay() {
         if x < 4 {
             x = 4;
         }
-        let mut y = cur_y + CELL_H as i32 + 2;
+        let mut y = cur_y + cell_h() as i32 + 2;
         if y + ph > FB_H as i32 - 4 {
             y = cur_y - ph - 2;
         }
@@ -2548,10 +2773,10 @@ unsafe fn draw_ime_overlay() {
         box_fill(x, y, pw, ph, gray);
         box_fill(x + 1, y + 1, pw - 2, ph - 2, white);
         box_fill(x + 4, y + 4, 24, 20, blue);
-        canvas_text("中".as_bytes(), x + 8, y + 6, white);
+        canvas_text("中".as_bytes(), x + 8, y + 6, white, FONT_UNICODE);
         let mut shown = [0u8; TEXT_MAX];
-        fit_text(label, pw - 38, &mut shown);
-        canvas_text(cstr_slice(&shown), x + 34, y + 6, black);
+        fit_text(label, pw - 38, &mut shown, FONT_UNICODE);
+        canvas_text(cstr_slice(&shown), x + 34, y + 6, black, FONT_UNICODE);
         return;
     }
 
@@ -2562,18 +2787,18 @@ unsafe fn draw_ime_overlay() {
     let mut sum = 0i32;
     for i in 0..s.ime_visible as usize {
         let mut cand = [0u8; TEXT_MAX];
-        fit_text(cstr_slice(&s.ime_cands[i]), max_w / 2 - 40, &mut cand);
+        fit_text(cstr_slice(&s.ime_cands[i]), max_w / 2 - 40, &mut cand, FONT_UNICODE);
         let clen = cstr_slice(&cand).len();
         entries[i][0] = b'1' + i as u8;
         entries[i][1] = b' ';
         let cp = clen.min(TEXT_MAX - 3);
         entries[i][2..2 + cp].copy_from_slice(&cand[..cp]);
         entries[i][2 + cp] = 0;
-        widths[i] = text_width(cstr_slice(&entries[i])) + 16;
+        widths[i] = text_width(cstr_slice(&entries[i]), FONT_UNICODE) + 16;
         sum += widths[i];
     }
     let mut pw = sum + 12;
-    let preedit_w = 44 + text_width(cstr_slice(&s.ime_preedit));
+    let preedit_w = 44 + text_width(cstr_slice(&s.ime_preedit), FONT_UNICODE);
     if pw < preedit_w {
         pw = preedit_w;
     }
@@ -2602,7 +2827,7 @@ unsafe fn draw_ime_overlay() {
     if x < 4 {
         x = 4;
     }
-    let mut y = cur_y + CELL_H as i32 + 2;
+    let mut y = cur_y + cell_h() as i32 + 2;
     if y + ph > FB_H as i32 - 4 {
         y = cur_y - ph - 2;
     }
@@ -2614,10 +2839,10 @@ unsafe fn draw_ime_overlay() {
     box_fill(x, y, pw, ph, gray);
     box_fill(x + 1, y + 1, pw - 2, ph - 2, white);
     box_fill(x + 4, y + 4, 24, 20, blue);
-    canvas_text("中".as_bytes(), x + 8, y + 6, white);
+    canvas_text("中".as_bytes(), x + 8, y + 6, white, FONT_UNICODE);
     let mut shown = [0u8; TEXT_MAX];
-    fit_text(cstr_slice(&s.ime_preedit), pw - 44, &mut shown);
-    canvas_text(cstr_slice(&shown), x + 34, y + 6, black);
+    fit_text(cstr_slice(&s.ime_preedit), pw - 44, &mut shown, FONT_UNICODE);
+    canvas_text(cstr_slice(&shown), x + 34, y + 6, black, FONT_UNICODE);
     let caret = (pinyin_fixed() as i32) * 16
         + (s.ime_caret as i32 - pinyin_fixed_bytes() as i32) * 8;
     if caret >= 0 && caret <= pw - 44 {
@@ -2625,7 +2850,7 @@ unsafe fn draw_ime_overlay() {
     }
     box_fill(x + 6, y + 27, pw - 12, 1, gray);
     if s.ime_visible == 0 {
-        canvas_text("请检查拼音；Enter 输入原文".as_bytes(), x + 12, y + 34, muted);
+        canvas_text("请检查拼音；Enter 输入原文".as_bytes(), x + 12, y + 34, muted, FONT_UNICODE);
     }
     for i in 0..s.ime_visible as usize {
         if i as i32 == s.ime_selected {
@@ -2636,6 +2861,7 @@ unsafe fn draw_ime_overlay() {
             x + col[i] + 6,
             y + row[i] + 3,
             if i as i32 == s.ime_selected { white } else { black },
+            FONT_UNICODE,
         );
     }
     box_fill(x + 6, y + ph - 23, pw - 12, 1, gray);
@@ -2662,24 +2888,26 @@ unsafe fn draw_ime_overlay() {
             l += 1;
         }
     }
-    fit_text(&footer[..l], pw - 16, &mut shown);
-    canvas_text(cstr_slice(&shown), x + 8, y + ph - 19, muted);
+    fit_text(&footer[..l], pw - 16, &mut shown, FONT_UNICODE);
+    canvas_text(cstr_slice(&shown), x + 8, y + ph - 19, muted, FONT_UNICODE);
 }
 
-const HELP_TEXT: &str = "How to use (physical keyboard):\n SHIFT tap / Ctrl+Space: Chinese/English\n SHIFT+key: uppercase/symbol   F1: this help\n F or Ctrl+Alt+F: switch font   ESC: to program\nPinyin: a-z; \' or v separates syllables\n SPACE/1-5: choose   -/=: page   ESC: cancel\n\nCheatsheet:\n TAB: complete path   UP/DOWN: history\n pwd | ls -l | cd <d> | cp/mv <f> <d> | rm [-rf] <f>\n top | more <f> | file <f> | grep <pat> <f>\n opkg install/remove <pkg>\n";
+const HELP_TEXT: &str = "How to use (physical keyboard):\n SHIFT tap / Ctrl+Space: Chinese/English\n SHIFT+key: uppercase/symbol   F1: this help\n Ctrl+Alt+F: switch font   ESC: to program\nPinyin: a-z; \' or v separates syllables\n SPACE/1-5: choose   -/=: page   ESC: cancel\n\nCheatsheet:\n TAB: complete path   UP/DOWN: history\n pwd | ls -l | cd <d> | cp/mv <f> <d> | rm [-rf] <f>\n top | more <f> | file <f> | grep <pat> <f>\n opkg install/remove <pkg>\n";
 
 unsafe fn draw_help_overlay() {
     let bg = rgb(64, 64, 64);
     let title_c = rgb(255, 255, 128);
     let text_c = rgb(128, 255, 128);
     canvas_fill(0, 0, FB_W as i32, FB_H as i32, bg);
+    let font = st().font;
     canvas_text(
         b"SDL Terminal by Benob, based on st-sdl",
         42,
         10,
         title_c,
+        font,
     );
-    canvas_text(HELP_TEXT.as_bytes(), 8, 28, text_c);
+    canvas_text(HELP_TEXT.as_bytes(), 8, 28, text_c, font);
 }
 
 /* Soft-float libm log() for the prebuilt soft-float pinyin engine
@@ -2792,47 +3020,80 @@ unsafe fn render_cell(x: usize, y: usize, cursor: bool) {
     if cell.mode & ATTR_WDUMMY != 0 {
         return;
     }
-    let wide = cell.mode & ATTR_WIDE != 0 && x + 1 < COLS && cell_at(x + 1, y).mode & ATTR_WDUMMY != 0;
+    let wide = cell.mode & ATTR_WIDE != 0 && x + 1 < ncols() && cell_at(x + 1, y).mode & ATTR_WDUMMY != 0;
     let cw = if wide { 2 } else { 1 };
     let (fg, bg) = compute_colors(cell, cursor);
-    let x0 = x * CELL_W;
-    let y0 = y * CELL_H;
-    let w = cw * CELL_W;
+    let x0 = x * cell_w();
+    let y0 = y * cell_h();
+    let w = cw * cell_w();
     let canvas = ptr::addr_of_mut!(CANVAS) as *mut u16;
-    for yy in 0..CELL_H {
+    for yy in 0..cell_h() {
         let row = canvas.add((y0 + yy) * FB_W + x0);
         for xx in 0..w {
             *row.add(xx) = bg;
         }
     }
+    let font = st().font;
     let (bmp, sw) = font_glyph(cell.ch);
-    if !bmp.is_null() && sw != 0 {
-        let rows = sw / 8;
-        for gy in 0..CELL_H {
+    let h = cell_h();
+    if font == FONT_UNICODE || cell.ch >= 0x80 {
+        if !bmp.is_null() && sw != 0 {
+            let rows = sw / 8;
+            for gy in 0..h {
+                let sy = gy * 16 / h;
+                let row = canvas.add((y0 + gy) * FB_W + x0);
+                for gx in 0..w {
+                    let sx = gx * sw / w;
+                    let byte = *bmp.add(sy * rows + sx / 8);
+                    if byte & (0x80 >> (sx % 8)) != 0 {
+                        *row.add(gx) = fg;
+                    }
+                }
+            }
+        } else {
+            /* visible missing-glyph box, like C draw_unicode */
+            for gy in 0..h {
+                let row = canvas.add((y0 + gy) * FB_W + x0);
+                for gx in 0..w {
+                    let ink = gx > 0
+                        && gx < w - 1
+                        && gy > 0
+                        && gy < h - 1
+                        && (gx == 1 || gx == w - 2 || gy == 1 || gy == h - 2);
+                    if ink {
+                        *row.add(gx) = fg;
+                    }
+                }
+            }
+        }
+    } else if font == FONT_CONSOLE {
+        let g = &tables::CONSOLE_FONT[(cell.ch as usize & 0xff) * 11..][..11];
+        let gh = h.min(11);
+        let gwc = w.min(6);
+        for gy in 0..gh {
             let row = canvas.add((y0 + gy) * FB_W + x0);
-            for gx in 0..w {
-                let sx = gx * sw / w;
-                let byte = *bmp.add(gy * rows + sx / 8);
-                if byte & (0x80 >> (sx % 8)) != 0 {
+            for gx in 0..gwc {
+                if g[gy] & (0x80 >> gx) != 0 {
                     *row.add(gx) = fg;
                 }
             }
         }
     } else {
-        /* visible missing-glyph box, like C draw_unicode */
-        for gy in 0..CELL_H {
+        let idx = (cell.ch as usize) & 0x7f;
+        let g = &tables::EMBEDDED_FONT[idx * 8..][..8];
+        let gh = h.min(6);
+        let gwc = w.min(6);
+        for gy in 0..gh {
             let row = canvas.add((y0 + gy) * FB_W + x0);
-            for gx in 0..w {
-                let ink = gx > 0 && gx < w - 1 && gy > 0 && gy < CELL_H - 1
-                    && (gx == 1 || gx == w - 2 || gy == 1 || gy == CELL_H - 2);
-                if ink {
+            for gx in 0..gwc {
+                if g[gy] & (0x80 >> gx) != 0 {
                     *row.add(gx) = fg;
                 }
             }
         }
     }
     if cell.mode & ATTR_UNDERLINE != 0 && !cursor {
-        let row = canvas.add((y0 + CELL_H - 1) * FB_W + x0);
+        let row = canvas.add((y0 + cell_h() - 1) * FB_W + x0);
         for gx in 0..w {
             *row.add(gx) = fg;
         }
@@ -2840,12 +3101,12 @@ unsafe fn render_cell(x: usize, y: usize, cursor: bool) {
 }
 
 unsafe fn restore_rect_cells(x: i32, y: i32, w: i32, h: i32) {
-    let cx0 = (x.max(0) / CELL_W as i32) as usize;
-    let cx1 = (((x + w).min(FB_W as i32) + CELL_W as i32 - 1) / CELL_W as i32)
-        .clamp(0, COLS as i32) as usize;
-    let cy0 = (y.max(0) / CELL_H as i32) as usize;
-    let cy1 = (((y + h).min(FB_H as i32) + CELL_H as i32 - 1) / CELL_H as i32)
-        .clamp(0, ROWS as i32) as usize;
+    let cx0 = (x.max(0) / cell_w() as i32) as usize;
+    let cx1 = (((x + w).min(FB_W as i32) + cell_w() as i32 - 1) / cell_w() as i32)
+        .clamp(0, ncols() as i32) as usize;
+    let cy0 = (y.max(0) / cell_h() as i32) as usize;
+    let cy1 = (((y + h).min(FB_H as i32) + cell_h() as i32 - 1) / cell_h() as i32)
+        .clamp(0, nrows() as i32) as usize;
     for cy in cy0..cy1 {
         for cx in cx0..cx1 {
             mark(cx, cy);
@@ -2880,7 +3141,7 @@ unsafe fn flush_rect(x: i32, y: i32, w: i32, h: i32) {
 unsafe fn render_all() {
     let s = st();
     let canvas = ptr::addr_of_mut!(CANVAS) as *mut u16;
-    let dirty = ptr::addr_of_mut!(DIRTY) as *mut [[bool; COLS]; ROWS];
+    let dirty = ptr::addr_of_mut!(DIRTY) as *mut [[bool; MAX_COLS]; MAX_ROWS];
 
     /* Overlay (help page or IME candidate window) geometry for this frame. */
     let new_ov: Option<(i32, i32, i32, i32)> = if s.show_help {
@@ -2910,7 +3171,7 @@ unsafe fn render_all() {
         let c2 = cell_at(cur_x.max(0) as usize, cur_y.max(0) as usize);
         if c2.mode & ATTR_WIDE != 0 {
             (*dirty)[cur_y.max(0) as usize][cur_x.max(0) as usize] = true;
-            if (cur_x as usize) + 1 < COLS {
+            if (cur_x as usize) + 1 < ncols() {
                 (*dirty)[cur_y.max(0) as usize][(cur_x + 1) as usize] = true;
             }
         } else {
@@ -2920,16 +3181,16 @@ unsafe fn render_all() {
     if s.last_cur_valid {
         (*dirty)[s.last_cur_y.max(0) as usize][s.last_cur_x.max(0) as usize] = true;
         let c = cell_at(s.last_cur_x.max(0) as usize, s.last_cur_y.max(0) as usize);
-        if c.mode & ATTR_WIDE != 0 && (s.last_cur_x as usize) + 1 < COLS {
+        if c.mode & ATTR_WIDE != 0 && (s.last_cur_x as usize) + 1 < ncols() {
             (*dirty)[s.last_cur_y.max(0) as usize][(s.last_cur_x + 1) as usize] = true;
         }
     }
 
-    for y in 0..ROWS {
-        let mut minx = COLS;
+    for y in 0..nrows() {
+        let mut minx = ncols();
         let mut maxx = 0usize;
         let mut any = false;
-        for x in 0..COLS {
+        for x in 0..ncols() {
             if (*dirty)[y][x] {
                 if !any {
                     minx = x;
@@ -2952,11 +3213,11 @@ unsafe fn render_all() {
                 /* background of dummy half when cursor overlaps wide char */
                 if is_cur || (cur_vis && y as i32 == cur_y && x > 0 && x as i32 - 1 == cur_x) {
                     let (_, bg) = compute_colors(cell, true);
-                    let x0 = x * CELL_W;
-                    let y0 = y * CELL_H;
-                    for yy in 0..CELL_H {
+                    let x0 = x * cell_w();
+                    let y0 = y * cell_h();
+                    for yy in 0..cell_h() {
                         let row = canvas.add((y0 + yy) * FB_W + x0);
-                        for xx in 0..CELL_W {
+                        for xx in 0..cell_w() {
                             *row.add(xx) = bg;
                         }
                     }
@@ -3007,12 +3268,12 @@ unsafe fn flush_row(y: usize, minx: usize, maxx: usize) {
     if s.fb_mem.is_null() {
         return;
     }
-    let full_span = minx == 0 && maxx + 1 >= COLS;
-    let x0 = minx * CELL_W;
-    let x1 = ((maxx + 1) * CELL_W).min(FB_W);
+    let full_span = minx == 0 && maxx + 1 >= ncols();
+    let x0 = minx * cell_w();
+    let x1 = ((maxx + 1) * cell_w()).min(FB_W);
     let canvas = ptr::addr_of!(CANVAS) as *const u16;
-    for py in 0..CELL_H {
-        let yy = y * CELL_H + py;
+    for py in 0..cell_h() {
+        let yy = y * cell_h() + py;
         let src = canvas.add(yy * FB_W + x0);
         let dst = s.fb_mem.add(
             (s.fb_origin_y + yy) * s.fb_line + (s.fb_origin_x + x0) * 2,
@@ -3459,7 +3720,7 @@ fn handle_key_event(code: u16, value: i32) {
         let ctrl = s.ctrl_l || s.ctrl_r;
         let alt = s.alt_l || s.alt_r;
         if code == KEY_F && ctrl && alt {
-            /* font switch shortcut (not ported) */
+            toggle_font();
             return;
         }
         if ime_handle_key(code, shift, ctrl, alt) {
@@ -3518,6 +3779,99 @@ fn open_input() -> bool {
 }
 
 /* ------------------------------------------------------------------ */
+/* libst-preload.so handoff (SysV message queue, same ABI as C)        */
+/* ------------------------------------------------------------------ */
+
+const MSG_CLIENT: libc::c_long = 1;
+const MSG_SERVER: libc::c_long = 2;
+const MSG_REQUEST_SHUTDOWN: libc::c_long = 3;
+const MSG_SHUTDOWN: libc::c_long = 4;
+const MSG_REQUEST_INIT: libc::c_long = 5;
+
+#[repr(C)]
+struct Msg {
+    typ: libc::c_long,
+    data: libc::c_long,
+}
+
+static mut PRELOAD_PATH: [u8; 600] = [0; 600];
+static mut PRELOAD_OK: bool = false;
+static mut EXE_DIR: [u8; 512] = [0; 512];
+static mut EXE_DIR_LEN: usize = 0;
+
+fn queue_key() -> libc::key_t {
+    unsafe {
+        let mut stbuf: libc::stat = core::mem::zeroed();
+        if libc::stat(b"st-sdl\0".as_ptr() as *const c_char, &mut stbuf) != 0 {
+            return -1;
+        }
+        let dev = stbuf.st_dev as u32;
+        let ino = stbuf.st_ino as u32;
+        (((1u32 & 0xff) << 24) | ((dev & 0xff) << 16) | (ino & 0xffff)) as libc::key_t
+    }
+}
+
+unsafe fn queue_create() -> c_int {
+    let key = queue_key();
+    if key < 0 {
+        return -1;
+    }
+    libc::msgget(key, libc::IPC_CREAT | 0o660)
+}
+
+unsafe fn queue_send(qid: c_int, typ: libc::c_long, data: libc::c_long) {
+    if qid < 0 {
+        return;
+    }
+    let m = Msg { typ, data };
+    let len = core::mem::size_of::<Msg>() - core::mem::size_of::<libc::c_long>();
+    libc::msgsnd(qid, &m as *const Msg as *const c_void, len, 0);
+}
+
+unsafe fn queue_read(qid: c_int, typ: libc::c_long, flags: c_int) -> Option<Msg> {
+    if qid < 0 {
+        return None;
+    }
+    let mut m = Msg { typ: 0, data: 0 };
+    let len = core::mem::size_of::<Msg>() - core::mem::size_of::<libc::c_long>();
+    if libc::msgrcv(qid, &mut m as *mut Msg as *mut c_void, len, typ, flags) < 0 {
+        return None;
+    }
+    Some(m)
+}
+
+/* Handle preload requests: suspend fb while an SDL child owns the screen. */
+unsafe fn service_preload_queue() {
+    let s = st();
+    if s.qid < 0 {
+        return;
+    }
+    if let Some(m) = queue_read(s.qid, MSG_CLIENT, libc::IPC_NOWAIT) {
+        if m.data == MSG_REQUEST_SHUTDOWN {
+            queue_send(s.qid, MSG_SERVER, MSG_SHUTDOWN);
+            console_graphics(false);
+            fb_close();
+            loop {
+                match queue_read(s.qid, MSG_CLIENT, 0) {
+                    Some(im) if im.data == MSG_REQUEST_INIT => break,
+                    Some(_) => continue,
+                    None => break,
+                }
+            }
+            if fb_init() {
+                fb_fill_black();
+            }
+            console_graphics(true);
+            ptr::write_bytes(ptr::addr_of_mut!(CANVAS) as *mut u16, 0, FB_W * FB_H);
+            s.ov_valid = false;
+            s.last_cur_valid = false;
+            mark_all();
+            render_all();
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* PTY / shell                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -3567,8 +3921,8 @@ fn tty_new() -> bool {
             return false;
         }
         let ws = libc::winsize {
-            ws_row: ROWS as u16,
-            ws_col: COLS as u16,
+            ws_row: nrows() as u16,
+            ws_col: ncols() as u16,
             ws_xpixel: FB_W as u16,
             ws_ypixel: FB_H as u16,
         };
@@ -3636,6 +3990,19 @@ unsafe fn exec_sh() -> ! {
         1,
     );
     let ps1 = b"\\[\\033[32m\\]\\W\\[\\033[00m\\]\\$ \0";
+
+    unsafe {
+        let preload = &*(ptr::addr_of!(PRELOAD_PATH) as *const [u8; 600]);
+        let ok = (*(ptr::addr_of!(PRELOAD_OK) as *const bool))
+            && preload[0] != 0;
+        if ok {
+            libc::setenv(
+                b"LD_PRELOAD\0".as_ptr() as *const c_char,
+                preload.as_ptr() as *const c_char,
+                1,
+            );
+        }
+    }
     libc::setenv(
         b"PS1\0".as_ptr() as *const c_char,
         ps1.as_ptr() as *const c_char,
@@ -3797,6 +4164,7 @@ fn feed_bytes(data: &[u8]) {
 
 fn selftest(path: *const c_char) -> bool {
     unsafe {
+        st().show_help = false;
         treset();
         let test: &str = "\x1b[1;37;44m st-rust no_std terminal \x1b[0m  \x1b[31mred\x1b[32m green\x1b[33m yellow\x1b[34m blue\x1b[35m magenta\x1b[36m cyan\x1b[37m white\r\n\
 \x1b[1mbold\x1b[0m \x1b[7mreverse\x1b[0m \x1b[4munderline\x1b[0m truecolor: \x1b[38;2;255;128;0morange\x1b[0m \x1b[48;2;30;60;120m\x1b[38;2;255;255;255m panel \x1b[0m\r\n\
@@ -3818,6 +4186,21 @@ fn selftest_help(path: *const c_char) -> bool {
         let mut s = st();
         s.show_help = true;
         s.ov_valid = false;
+        render_all();
+        write_canvas_bmp(path)
+    }
+}
+
+fn selftest_font(path: *const c_char) -> bool {
+    unsafe {
+        st().show_help = false;
+        treset();
+        set_font(FONT_CONSOLE);
+        feed_bytes(
+            "console 6x11 font: The quick brown fox jumps over the lazy dog 0123456789\r\n\
+\x1b[32m中文宽字符测试\x1b[0m: \x1b[7mreverse\x1b[0m \x1b[4munderline\x1b[0m\r\n\
+133 columns x 43 rows fill the 800x480 screen".as_bytes(),
+        );
         render_all();
         write_canvas_bmp(path)
     }
@@ -3877,9 +4260,27 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
     init_colormap();
     let mut s = unsafe { st() };
     s.top = 0;
-    s.bot = ROWS as i32 - 1;
+    s.bot = nrows() as i32 - 1;
     s.modes = MODE_WRAP;
     tabs_init(s);
+
+    /* Resolve executable directory and preload library path. */
+    unsafe {
+        let dirp = ptr::addr_of_mut!(EXE_DIR) as *mut [u8; 512];
+        let len = resolve_exe_dir(&mut *dirp);
+        EXE_DIR_LEN = len;
+        let suffix = b"libst-preload.so\0";
+        let dst = ptr::addr_of_mut!(PRELOAD_PATH) as *mut u8;
+        if len + suffix.len() < 600 {
+            for j in 0..len {
+                *dst.add(j) = (*dirp)[j];
+            }
+            for j in 0..suffix.len() {
+                *dst.add(len + j) = suffix[j];
+            }
+            PRELOAD_OK = libc::access(dst as *const c_char, libc::R_OK) == 0;
+        }
+    }
 
     let mut font_opt: *const c_char = ptr::null();
     let mut io_opt: *const c_char = ptr::null();
@@ -3916,6 +4317,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
             i += 1;
             selftest_path = unsafe { *argv.offset(i as isize) };
             selftest_mode = 2;
+        } else if a == b"--selftest-font" && i + 1 < argc {
+            i += 1;
+            selftest_path = unsafe { *argv.offset(i as isize) };
+            selftest_mode = 3;
         } else if a == b"--pinyin-test" {
             pinyin_test_mode = true;
         } else if a == b"-h" || a == b"--help" {
@@ -3969,6 +4374,15 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
             2,
             b"st: Chinese font not found; put unifont.hex in fonts/ beside st or set ST_FONT.\n",
         );
+        unsafe {
+            let s = st();
+            s.font = FONT_CONSOLE;
+            s.cols = FB_W / 6;
+            s.rows = FB_H / 11;
+            s.cell_w = 6;
+            s.cell_h = 11;
+            s.bot = s.rows as i32 - 1;
+        }
     }
 
     /* Pinyin dictionaries: ST_IME_DICT/ST_IME_USER or <exe dir>/ime-data/... */
@@ -4055,6 +4469,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         let ok = match selftest_mode {
             1 => selftest_help(selftest_path),
             2 => selftest_ime(selftest_path),
+            3 => selftest_font(selftest_path),
             _ => selftest(selftest_path),
         };
         return if ok { 0 } else { 1 };
@@ -4104,9 +4519,16 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         libc::signal(libc::SIGHUP, on_quit as usize as libc::sighandler_t);
     }
 
+    unsafe {
+        st().qid = queue_create();
+    }
     let mut readbuf = [0u8; 4096];
     loop {
         unsafe {
+            if QUIT || CHILD_GONE {
+                break;
+            }
+            service_preload_queue();
             if QUIT || CHILD_GONE {
                 break;
             }
