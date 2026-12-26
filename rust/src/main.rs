@@ -41,6 +41,8 @@ const DEFAULT_CS: u16 = 256;
 const DEFAULT_UCS: u16 = 257;
 
 const TABSPACES: usize = 4;
+const REPEAT_DELAY_MS: i64 = 250;
+const REPEAT_INTERVAL_MS: i64 = 33;
 
 const FBIOGET_VSCREENINFO: u32 = 0x4600;
 const FBIOGET_FSCREENINFO: u32 = 0x4602;
@@ -369,6 +371,10 @@ struct State {
     ov_w: i32,
     ov_h: i32,
 
+    /* key auto-repeat (d2kbd does not emit EV_KEY repeats) */
+    held_code: u16,
+    held_next_ms: i64,
+
     /* modifiers */
     shift_l: bool,
     shift_r: bool,
@@ -585,6 +591,19 @@ impl State {
         s.ime_punct = true;
         s.show_help = true;
         s
+    }
+}
+
+fn now_ms() -> i64 {
+    let mut ts: libc::timespec = unsafe { core::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+        ts.tv_sec as i64 * 1000 + ts.tv_nsec as i64 / 1_000_000
+    } else {
+        let mut tv: libc::timeval = unsafe { core::mem::zeroed() };
+        unsafe {
+            libc::gettimeofday(&mut tv, ptr::null_mut());
+        }
+        tv.tv_sec as i64 * 1000 + tv.tv_usec as i64 / 1000
     }
 }
 
@@ -3471,6 +3490,20 @@ fn ctrl_code(c: u8) -> u8 {
     }
 }
 
+fn is_repeatable_key(code: u16) -> bool {
+    !matches!(
+        code,
+        KEY_LEFTSHIFT
+            | KEY_RIGHTSHIFT
+            | KEY_LEFTCTRL
+            | KEY_RIGHTCTRL
+            | KEY_LEFTALT
+            | KEY_RIGHTALT
+            | KEY_CAPSLOCK
+            | KEY_NUMLOCK
+    )
+}
+
 fn emit_key_normal(code: u16, shift: bool, ctrl: bool, alt: bool) {
     unsafe {
         let s = st();
@@ -3651,6 +3684,13 @@ fn handle_key_event(code: u16, value: i32) {
                 s.show_help = false;
             }
             return;
+        }
+        /* Track held key for software auto-repeat. */
+        if value == 1 && is_repeatable_key(code) {
+            s.held_code = code;
+            s.held_next_ms = now_ms() + REPEAT_DELAY_MS;
+        } else if value == 0 && code == s.held_code {
+            s.held_code = 0;
         }
         if code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT {
             let bit = if code == KEY_LEFTSHIFT { 1u8 } else { 2u8 };
@@ -3852,6 +3892,7 @@ unsafe fn service_preload_queue() {
     }
     if let Some(m) = queue_read(s.qid, MSG_CLIENT, libc::IPC_NOWAIT) {
         if m.data == MSG_REQUEST_SHUTDOWN {
+            s.held_code = 0;
             queue_send(s.qid, MSG_SERVER, MSG_SHUTDOWN);
             console_graphics(false);
             fb_close();
@@ -4553,7 +4594,18 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
                 revents: 0,
             },
         ];
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) };
+        let timeout_ms = unsafe {
+            let s = st();
+            let mut t = 50i32;
+            if s.held_code != 0 {
+                let due = (s.held_next_ms - now_ms()).max(0) as i32;
+                if due < t {
+                    t = due;
+                }
+            }
+            t
+        };
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
         if n < 0 {
             continue;
         }
@@ -4610,6 +4662,29 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
             /* IME/help/font changes are local: redraw even without PTY output. */
             if got_key {
                 need_render = true;
+            }
+        }
+        /* Software key auto-repeat while a key is held (d2kbd has none). */
+        unsafe {
+            let held = st().held_code;
+            if held != 0 {
+                let mut now = now_ms();
+                let mut sent = false;
+                if now >= st().held_next_ms {
+                    while now >= st().held_next_ms {
+                        handle_key_event(held, 2);
+                        sent = true;
+                        st().held_next_ms += REPEAT_INTERVAL_MS;
+                        if st().held_next_ms < now - 200 {
+                            st().held_next_ms = now + REPEAT_INTERVAL_MS;
+                        }
+                    }
+                    now = now_ms();
+                }
+                let _ = now;
+                if sent {
+                    need_render = true;
+                }
             }
         }
         if need_render {
