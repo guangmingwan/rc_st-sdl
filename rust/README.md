@@ -51,6 +51,18 @@ Implemented so far:
 The GMenuNX "终端" entry now runs `st-rust`; the C `st` binary (rebuilt with
 the fixed preload queue path) is kept as a fallback.
 
+Recent fixes:
+
+- OSC buffer 1024 bytes; overlong OSC payloads are swallowed until BEL/ST
+  instead of leaking to the screen (systemd OSC 3008 prompt context, OSC 7)
+- OSC/Str terminator bytes (BEL, ESC \\) are consumed, not printed (no stray
+  backslash before shell prompts)
+- Software key auto-repeat (250 ms delay / 33 ms interval; d2kbd has none)
+- Outer tty (launcher/GMenuNX VT) put in raw mode with ISIG/IEXTEN cleared,
+  restored on exit (Ctrl+C/Z only reach the PTY child)
+- xterm modifier parameter fixed (Ctrl+Left sends ESC[1;5D, Alt+Left 1;3D);
+  st-256color terminfo on the device extended with kLFT5/kRFT5/... for vim
+
 Not ported yet:
 
 - Mouse/touch selection (copy only; the C version's paste is TODO too),
