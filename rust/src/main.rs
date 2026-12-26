@@ -338,6 +338,9 @@ struct State {
     fb_origin_y: usize,
     fb_bpp: i32,
     console_tty_fd: c_int,
+    tty_fd: c_int,
+    tio_saved: bool,
+    tio_old: libc::termios,
 
     /* io */
     cmdfd: c_int,
@@ -583,6 +586,7 @@ impl State {
         s.cell_h = 16;
         s.fb_fd = -1;
         s.console_tty_fd = -1;
+        s.tty_fd = -1;
         s.cmdfd = -1;
         s.input_fd = -1;
         s.iofd = -1;
@@ -591,6 +595,77 @@ impl State {
         s.ime_punct = true;
         s.show_help = true;
         s
+    }
+}
+
+fn tty_save() {
+    let s = unsafe { st() };
+    if s.tio_saved {
+        return;
+    }
+    let mut fd = -1;
+    if unsafe { libc::isatty(0) } != 0 {
+        fd = 0;
+    } else {
+        for path in [b"/dev/tty\0".as_slice(), b"/dev/tty1\0".as_slice()] {
+            let f = unsafe {
+                libc::open(
+                    path.as_ptr() as *const c_char,
+                    libc::O_RDWR | libc::O_NOCTTY,
+                )
+            };
+            if f >= 0 {
+                fd = f;
+                break;
+            }
+        }
+    }
+    if fd >= 0 {
+        unsafe {
+            if libc::tcgetattr(fd, &mut s.tio_old) == 0 {
+                s.tty_fd = fd;
+                s.tio_saved = true;
+            } else if fd != 0 {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+/* Put the outer tty (the launcher/GMenuNX VT) in raw mode with ISIG/IEXTEN
+ * off: physical Ctrl+C/Z/\ must only reach the PTY child, never signal the
+ * outer boot shell. Restored on exit. */
+fn tty_raw() {
+    let s = unsafe { st() };
+    if !s.tio_saved {
+        tty_save();
+    }
+    if !s.tio_saved || s.tty_fd < 0 {
+        return;
+    }
+    let mut t = unsafe { s.tio_old };
+    t.c_lflag &= !((libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN) as libc::tcflag_t);
+    t.c_iflag &= !((libc::IXON | libc::ICRNL) as libc::tcflag_t);
+    t.c_cc[libc::VMIN as usize] = 0;
+    t.c_cc[libc::VTIME as usize] = 0;
+    unsafe {
+        libc::tcsetattr(s.tty_fd, libc::TCSANOW, &t);
+    }
+}
+
+fn tty_restore() {
+    let s = unsafe { st() };
+    if s.tio_saved && s.tty_fd >= 0 {
+        unsafe {
+            libc::tcsetattr(s.tty_fd, libc::TCSANOW, &s.tio_old);
+        }
+    }
+    unsafe {
+        if s.tty_fd > 2 {
+            libc::close(s.tty_fd);
+        }
+        s.tty_fd = -1;
+        s.tio_saved = false;
     }
 }
 
@@ -4097,6 +4172,7 @@ extern "C" fn on_quit(_sig: c_int) {
 }
 
 fn cleanup() {
+    tty_restore();
     unsafe {
         pinyin_close();
     }
@@ -4553,6 +4629,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
     unsafe {
         fb_fill_black();
     }
+    tty_raw();
     console_graphics(true);
     treset();
     /* Start with a clean full frame. */

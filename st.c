@@ -1217,6 +1217,45 @@ static int open_pty_pair(int *pm, int *ps, struct winsize *w)
 	return 0;
 }
 
+static int outer_tty_fd = -1;
+static struct termios outer_tty_old;
+static int outer_tty_saved = 0;
+
+static void outer_tty_restore(void)
+{
+	if (outer_tty_saved && outer_tty_fd >= 0)
+		tcsetattr(outer_tty_fd, TCSANOW, &outer_tty_old);
+	if (outer_tty_fd > 2)
+		close(outer_tty_fd);
+	outer_tty_fd = -1;
+	outer_tty_saved = 0;
+}
+
+/* Put the launching tty (launcher/GMenuNX VT) in raw mode with ISIG/IEXTEN
+ * off so physical Ctrl+C/Z/\\ only reach the PTY child, not the outer
+ * boot shell. */
+static void outer_tty_raw(void)
+{
+	int fd = -1;
+	struct termios t;
+	if (isatty(STDIN_FILENO)) fd = STDIN_FILENO;
+	else {
+		fd = open("/dev/tty", O_RDWR | O_NOCTTY);
+		if (fd < 0) fd = open("/dev/tty1", O_RDWR | O_NOCTTY);
+	}
+	if (fd < 0) return;
+	if (tcgetattr(fd, &outer_tty_old) == 0) {
+		outer_tty_fd = fd;
+		outer_tty_saved = 1;
+		t = outer_tty_old;
+		t.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN);
+		t.c_iflag &= ~(IXON | ICRNL);
+		t.c_cc[VMIN] = 0;
+		t.c_cc[VTIME] = 0;
+		tcsetattr(fd, TCSANOW, &t);
+	} else if (fd != STDIN_FILENO) close(fd);
+}
+
 void ttynew(void)
 {
 	int m, s;
@@ -3723,6 +3762,8 @@ run:
 	tnew((initial_width - 2 * borderpx) / font_char_width(get_display_font()),
 		 (initial_height - 2 * borderpx) / font_line_height(get_display_font()));
 	ttynew();
+	outer_tty_raw();
+	atexit(outer_tty_restore);
 	char dictionary[PATH_MAX + 64], user_dictionary[PATH_MAX + 64];
 	const char *configured_dictionary = getenv("ST_IME_DICT");
 	const char *configured_user = getenv("ST_IME_USER");
