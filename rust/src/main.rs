@@ -1,0 +1,3027 @@
+/*
+ * st-rust: no_std Rust rewrite of the WQX D2 terminal (st-sdl).
+ *
+ * Terminal emulator + 800x480 RGB565 framebuffer backend + D2 Keyboard
+ * evdev input + PTY shell, using GNU Unifont (.hex) like the C version.
+ * Branch wqx-d2-rust.
+ */
+
+#![no_std]
+#![no_main]
+
+use core::panic::PanicInfo;
+use core::ptr;
+use libc::{c_char, c_int, c_uint, c_void};
+
+const ROWS: usize = 30;
+const COLS: usize = 100;
+const CELL_W: usize = 8;
+const CELL_H: usize = 16;
+const FB_W: usize = 800;
+const FB_H: usize = 480;
+
+/* Glyph mode bits (same as C). */
+const ATTR_REVERSE: u16 = 1;
+const ATTR_UNDERLINE: u16 = 2;
+const ATTR_BOLD: u16 = 4;
+const ATTR_GFX: u16 = 8;
+const ATTR_ITALIC: u16 = 16;
+const ATTR_BLINK: u16 = 32;
+const ATTR_WIDE: u16 = 64;
+const ATTR_WDUMMY: u16 = 128;
+
+const DEFAULT_FG: u16 = 7;
+const DEFAULT_BG: u16 = 0;
+const DEFAULT_CS: u16 = 256;
+const DEFAULT_UCS: u16 = 257;
+
+const TABSPACES: usize = 4;
+
+const FBIOGET_VSCREENINFO: u32 = 0x4600;
+const FBIOGET_FSCREENINFO: u32 = 0x4602;
+const KDSETMODE: u32 = 0x4B3A;
+const KD_TEXT: u32 = 0;
+const KD_GRAPHICS: u32 = 1;
+
+const EV_KEY: u16 = 1;
+
+/* Linux key codes (linux/input-event-codes.h). */
+const KEY_ESC: u16 = 1;
+const KEY_1: u16 = 2;
+const KEY_2: u16 = 3;
+const KEY_3: u16 = 4;
+const KEY_4: u16 = 5;
+const KEY_5: u16 = 6;
+const KEY_6: u16 = 7;
+const KEY_7: u16 = 8;
+const KEY_8: u16 = 9;
+const KEY_9: u16 = 10;
+const KEY_0: u16 = 11;
+const KEY_MINUS: u16 = 12;
+const KEY_EQUAL: u16 = 13;
+const KEY_BACKSPACE: u16 = 14;
+const KEY_TAB: u16 = 15;
+const KEY_Q: u16 = 16;
+const KEY_W: u16 = 17;
+const KEY_E: u16 = 18;
+const KEY_R: u16 = 19;
+const KEY_T: u16 = 20;
+const KEY_Y: u16 = 21;
+const KEY_U: u16 = 22;
+const KEY_I: u16 = 23;
+const KEY_O: u16 = 24;
+const KEY_P: u16 = 25;
+const KEY_LEFTBRACE: u16 = 26;
+const KEY_RIGHTBRACE: u16 = 27;
+const KEY_ENTER: u16 = 28;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_A: u16 = 30;
+const KEY_S: u16 = 31;
+const KEY_D: u16 = 32;
+const KEY_F: u16 = 33;
+const KEY_G: u16 = 34;
+const KEY_H: u16 = 35;
+const KEY_J: u16 = 36;
+const KEY_K: u16 = 37;
+const KEY_L: u16 = 38;
+const KEY_SEMICOLON: u16 = 39;
+const KEY_APOSTROPHE: u16 = 40;
+const KEY_GRAVE: u16 = 41;
+const KEY_LEFTSHIFT: u16 = 42;
+const KEY_BACKSLASH: u16 = 43;
+const KEY_Z: u16 = 44;
+const KEY_X: u16 = 45;
+const KEY_C: u16 = 46;
+const KEY_V: u16 = 47;
+const KEY_B: u16 = 48;
+const KEY_N: u16 = 49;
+const KEY_M: u16 = 50;
+const KEY_COMMA: u16 = 51;
+const KEY_DOT: u16 = 52;
+const KEY_SLASH: u16 = 53;
+const KEY_RIGHTSHIFT: u16 = 54;
+const KEY_KPASTERISK: u16 = 55;
+const KEY_LEFTALT: u16 = 56;
+const KEY_SPACE: u16 = 57;
+const KEY_CAPSLOCK: u16 = 58;
+const KEY_F1: u16 = 59;
+const KEY_F2: u16 = 60;
+const KEY_F3: u16 = 61;
+const KEY_F4: u16 = 62;
+const KEY_F5: u16 = 63;
+const KEY_F6: u16 = 64;
+const KEY_F7: u16 = 65;
+const KEY_F8: u16 = 66;
+const KEY_F9: u16 = 67;
+const KEY_F10: u16 = 68;
+const KEY_NUMLOCK: u16 = 69;
+const KEY_KP7: u16 = 71;
+const KEY_KP8: u16 = 72;
+const KEY_KP9: u16 = 73;
+const KEY_KPMINUS: u16 = 74;
+const KEY_KP4: u16 = 75;
+const KEY_KP5: u16 = 76;
+const KEY_KP6: u16 = 77;
+const KEY_KPPLUS: u16 = 78;
+const KEY_KP1: u16 = 79;
+const KEY_KP2: u16 = 80;
+const KEY_KP3: u16 = 81;
+const KEY_KP0: u16 = 82;
+const KEY_KPDOT: u16 = 83;
+const KEY_F11: u16 = 87;
+const KEY_F12: u16 = 88;
+const KEY_KPENTER: u16 = 96;
+const KEY_RIGHTCTRL: u16 = 97;
+const KEY_KPSLASH: u16 = 98;
+const KEY_RIGHTALT: u16 = 100;
+const KEY_HOME: u16 = 102;
+const KEY_UP: u16 = 103;
+const KEY_PAGEUP: u16 = 104;
+const KEY_LEFT: u16 = 105;
+const KEY_RIGHT: u16 = 106;
+const KEY_END: u16 = 107;
+const KEY_DOWN: u16 = 108;
+const KEY_PAGEDOWN: u16 = 109;
+const KEY_INSERT: u16 = 110;
+const KEY_DELETE: u16 = 111;
+
+/* ------------------------------------------------------------------ */
+/* Cells / statics                                                     */
+/* ------------------------------------------------------------------ */
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Cell {
+    ch: u32,
+    mode: u16,
+    fg: u16,
+    bg: u16,
+}
+
+const BLANK: Cell = Cell {
+    ch: 0x20,
+    mode: 0,
+    fg: DEFAULT_FG,
+    bg: DEFAULT_BG,
+};
+
+static mut MAIN: [[Cell; COLS]; ROWS] = [[BLANK; COLS]; ROWS];
+static mut ALT: [[Cell; COLS]; ROWS] = [[BLANK; COLS]; ROWS];
+static mut DIRTY: [[bool; COLS]; ROWS] = [[false; COLS]; ROWS];
+static mut CANVAS: [u16; FB_W * FB_H] = [0; FB_W * FB_H];
+static mut PAL565: [u16; 258] = [0; 258];
+
+struct Font {
+    bmp: *mut u8,   /* 65536 * 32 bytes */
+    width: *mut u8, /* 8 or 16 (or 0 missing) */
+}
+static mut FONT: Font = Font {
+    bmp: ptr::null_mut(),
+    width: ptr::null_mut(),
+};
+
+/* ------------------------------------------------------------------ */
+/* State                                                               */
+/* ------------------------------------------------------------------ */
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct FbBitfield {
+    offset: u32,
+    length: u32,
+    msb_right: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct FbVar {
+    xres: u32,
+    yres: u32,
+    xres_virtual: u32,
+    yres_virtual: u32,
+    xoffset: u32,
+    yoffset: u32,
+    bits_per_pixel: u32,
+    grayscale: u32,
+    red: FbBitfield,
+    green: FbBitfield,
+    blue: FbBitfield,
+    transp: FbBitfield,
+    nonstd: u32,
+    activate: u32,
+    height: u32,
+    width: u32,
+    accel_flags: u32,
+    pixclock: u32,
+    left_margin: u32,
+    right_margin: u32,
+    upper_margin: u32,
+    lower_margin: u32,
+    hsync_len: u32,
+    vsync_len: u32,
+    sync: u32,
+    vmode: u32,
+    rotate: u32,
+    reserved: [u32; 5],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct FbFix {
+    id: [u8; 16],
+    smem_start: libc::c_ulong,
+    smem_len: u32,
+    typ: u32,
+    type_aux: u32,
+    visual: u32,
+    xpanstep: u16,
+    ypanstep: u16,
+    ywrapstep: u16,
+    line_length: u32,
+    mmio_start: libc::c_ulong,
+    mmio_len: u32,
+    accel: u32,
+    reserved: [u16; 3],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct InputEvent {
+    sec: u32,
+    usec: u32,
+    typ: u16,
+    code: u16,
+    value: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Attr {
+    fg: u16,
+    bg: u16,
+    mode: u16,
+}
+
+impl Attr {
+    const fn new() -> Self {
+        Attr {
+            fg: DEFAULT_FG,
+            bg: DEFAULT_BG,
+            mode: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum EscState {
+    Ground,
+    Esc,
+    EscSkip,
+    Csi,
+    Osc,
+    OscEsc,
+    Str,
+    StrEsc,
+}
+
+struct State {
+    cx: i32,
+    cy: i32,
+    attr: Attr,
+    saved: (i32, i32, Attr),
+    alt_saved: (i32, i32, Attr),
+    top: i32,
+    bot: i32,
+    wrapnext: bool,
+    cursor_hidden: bool,
+    alt_active: bool,
+    modes: u32,
+    tabs: [bool; COLS],
+
+    esc: EscState,
+    csi_priv: u8,
+    csi_args: [i32; 16],
+    csi_narg: usize,
+    csi_cur: i32,
+    csi_has: bool,
+    csi_inter: bool,
+    gfx_charset: bool,
+    osc_buf: [u8; 160],
+    osc_len: usize,
+    utf8: [u8; 4],
+    utf8_len: usize,
+    last_ch: u32,
+
+    /* rendered cursor tracking */
+    last_cur_x: i32,
+    last_cur_y: i32,
+    last_cur_valid: bool,
+
+    /* fb */
+    fb_fd: c_int,
+    fb_mem: *mut u8,
+    fb_size: usize,
+    fb_line: usize,
+    fb_origin_x: usize,
+    fb_origin_y: usize,
+    fb_bpp: i32,
+    console_tty_fd: c_int,
+
+    /* io */
+    cmdfd: c_int,
+    input_fd: c_int,
+    iofd: c_int,
+    child: i32,
+
+    /* modifiers */
+    shift_l: bool,
+    shift_r: bool,
+    ctrl_l: bool,
+    ctrl_r: bool,
+    alt_l: bool,
+    alt_r: bool,
+    caps: bool,
+    numlock: bool,
+}
+
+static mut ST_PTR: *mut State = ptr::null_mut();
+static mut QUIT: bool = false;
+static mut CHILD_GONE: bool = false;
+
+unsafe fn st() -> &'static mut State {
+    &mut *ST_PTR
+}
+
+const MODE_WRAP: u32 = 1;
+const MODE_INSERT: u32 = 2;
+const MODE_APPKEYPAD: u32 = 4;
+const MODE_ALTSREEN_DUMMY: u32 = 8;
+const MODE_CRLF: u32 = 16;
+const MODE_MOUSE: u32 = 32 | 64;
+const MODE_REVERSE: u32 = 128;
+const MODE_BRACKETED: u32 = 512;
+
+impl State {
+    fn new() -> Self {
+        let mut s: State = unsafe { core::mem::zeroed() };
+        s.attr = Attr::new();
+        s.saved = (0, 0, Attr::new());
+        s.alt_saved = (0, 0, Attr::new());
+        s.fb_fd = -1;
+        s.console_tty_fd = -1;
+        s.cmdfd = -1;
+        s.input_fd = -1;
+        s.iofd = -1;
+        s.last_cur_valid = false;
+        s
+    }
+}
+
+fn write_fd(fd: c_int, s: &[u8]) {
+    let mut off = 0usize;
+    while off < s.len() {
+        let n = unsafe {
+            libc::write(
+                fd,
+                s[off..].as_ptr() as *const c_void,
+                s.len() - off,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        off += n as usize;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Unicode width / palette / font                                      */
+/* ------------------------------------------------------------------ */
+
+fn unicode_width(u: u32) -> usize {
+    if u >= 0x1100
+        && (u <= 0x115f
+            || u == 0x2329
+            || u == 0x232a
+            || (u >= 0x2e80 && u <= 0xa4cf && u != 0x303f)
+            || (u >= 0xac00 && u <= 0xd7a3)
+            || (u >= 0xf900 && u <= 0xfaff)
+            || (u >= 0xfe10 && u <= 0xfe19)
+            || (u >= 0xfe30 && u <= 0xfe6f)
+            || (u >= 0xff01 && u <= 0xff60)
+            || (u >= 0xffe0 && u <= 0xffe6)
+            || (u >= 0x1f300 && u <= 0x1faff)
+            || (u >= 0x20000 && u <= 0x3fffd))
+    {
+        2
+    } else {
+        1
+    }
+}
+
+fn rgb565(r: u32, g: u32, b: u32) -> u16 {
+    (((r >> 3) & 0x1f) << 11 | ((g >> 2) & 0x3f) << 5 | ((b >> 3) & 0x1f)) as u16
+}
+
+fn init_colormap() {
+    unsafe {
+        let pal = ptr::addr_of_mut!(PAL565) as *mut u16;
+        let base: [u16; 16] = [
+            rgb565(0, 0, 0),
+            rgb565(128, 0, 0),
+            rgb565(0, 128, 0),
+            rgb565(128, 128, 0),
+            rgb565(0, 0, 128),
+            rgb565(128, 0, 128),
+            rgb565(0, 128, 128),
+            rgb565(192, 192, 192),
+            rgb565(128, 128, 128),
+            rgb565(255, 0, 0),
+            rgb565(0, 255, 0),
+            rgb565(255, 255, 0),
+            rgb565(0, 0, 255),
+            rgb565(255, 0, 255),
+            rgb565(0, 255, 255),
+            rgb565(255, 255, 255),
+        ];
+        for i in 0..16 {
+            *pal.add(i) = base[i];
+        }
+        let mut idx = 16usize;
+        for r in 0..6u32 {
+            for g in 0..6u32 {
+                for b in 0..6u32 {
+                    let rr = if r == 0 { 0 } else { 0x37 + 0x28 * r };
+                    let gg = if g == 0 { 0 } else { 0x37 + 0x28 * g };
+                    let bb = if b == 0 { 0 } else { 0x37 + 0x28 * b };
+                    *pal.add(idx) = rgb565(rr, gg, bb);
+                    idx += 1;
+                }
+            }
+        }
+        for r in 0..24u32 {
+            let v = 8 + 10 * r;
+            *pal.add(idx) = rgb565(v, v, v);
+            idx += 1;
+        }
+        *pal.add(256) = rgb565(204, 204, 204);
+        *pal.add(257) = rgb565(51, 51, 51);
+    }
+}
+
+fn palette_rgb(idx: usize) -> (u32, u32, u32) {
+    let i = if idx > 257 { 0 } else { idx };
+    if i < 16 {
+        const T: [(u32, u32, u32); 16] = [
+            (0, 0, 0),
+            (128, 0, 0),
+            (0, 128, 0),
+            (128, 128, 0),
+            (0, 0, 128),
+            (128, 0, 128),
+            (0, 128, 128),
+            (192, 192, 192),
+            (128, 128, 128),
+            (255, 0, 0),
+            (0, 255, 0),
+            (255, 255, 0),
+            (0, 0, 255),
+            (255, 0, 255),
+            (0, 255, 255),
+            (255, 255, 255),
+        ];
+        T[i]
+    } else if i < 256 {
+        let v = i - 16;
+        let r = (v / 36) as u32;
+        let g = ((v / 6) % 6) as u32;
+        let b = (v % 6) as u32;
+        (
+            if r == 0 { 0 } else { 0x37 + 0x28 * r },
+            if g == 0 { 0 } else { 0x37 + 0x28 * g },
+            if b == 0 { 0 } else { 0x37 + 0x28 * b },
+        )
+    } else if i == 256 {
+        (204, 204, 204)
+    } else {
+        (51, 51, 51)
+    }
+}
+
+fn nearest_color(r: i32, g: i32, b: i32) -> u16 {
+    let mut best = i64::MAX;
+    let mut besti = 0u16;
+    for i in 0..256usize {
+        let (pr, pg, pb) = palette_rgb(i);
+        let dr = pr as i64 - r as i64;
+        let dg = pg as i64 - g as i64;
+        let db = pb as i64 - b as i64;
+        let d = dr * dr + dg * dg + db * db;
+        if d < best {
+            best = d;
+            besti = i as u16;
+        }
+    }
+    besti
+}
+
+fn hex_val(c: u8) -> i32 {
+    match c {
+        b'0'..=b'9' => (c - b'0') as i32,
+        b'a'..=b'f' => (c - b'a' + 10) as i32,
+        b'A'..=b'F' => (c - b'A' + 10) as i32,
+        _ => -1,
+    }
+}
+
+/* Parse GNU Unifont .hex into the bitmap/width tables. */
+fn load_unifont(path: *const c_char) -> bool {
+    unsafe {
+        let fd = libc::open(path, libc::O_RDONLY);
+        if fd < 0 {
+            return false;
+        }
+        let bmp = libc::calloc(65536, 32) as *mut u8;
+        let widths = libc::calloc(65536, 1) as *mut u8;
+        if bmp.is_null() || widths.is_null() {
+            if !bmp.is_null() {
+                libc::free(bmp as *mut c_void);
+            }
+            if !widths.is_null() {
+                libc::free(widths as *mut c_void);
+            }
+            libc::close(fd);
+            return false;
+        }
+        let mut buf = [0u8; 4096];
+        let mut line = [0u8; 96];
+        let mut llen = 0usize;
+        let mut count = 0u32;
+        loop {
+            let n = libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len());
+            if n <= 0 {
+                break;
+            }
+            for &c in &buf[..n as usize] {
+                if c == b'\n' || c == b'\r' {
+                    if llen >= 36 && line[4] == b':' {
+                        let mut u = 0u32;
+                        let mut ok = true;
+                        for i in 0..4 {
+                            let h = hex_val(line[i]);
+                            if h < 0 {
+                                ok = false;
+                                break;
+                            }
+                            u = (u << 4) | h as u32;
+                        }
+                        let hex = llen - 5;
+                        if ok && (hex == 32 || hex == 64) {
+                            let dst = bmp.add((u as usize) * 32);
+                            for i in 0..hex / 2 {
+                                let hi = hex_val(line[5 + i * 2]);
+                                let lo = hex_val(line[6 + i * 2]);
+                                if hi < 0 || lo < 0 {
+                                    ok = false;
+                                    break;
+                                }
+                                *dst.add(i) = ((hi << 4) | lo) as u8;
+                            }
+                            if ok {
+                                *widths.add(u as usize) = if hex == 32 { 8 } else { 16 };
+                                count += 1;
+                            }
+                        }
+                    }
+                    llen = 0;
+                    continue;
+                }
+                if llen < line.len() {
+                    line[llen] = c;
+                    llen += 1;
+                }
+            }
+        }
+        libc::close(fd);
+        if count == 0 {
+            libc::free(bmp as *mut c_void);
+            libc::free(widths as *mut c_void);
+            return false;
+        }
+        let f = &mut *ptr::addr_of_mut!(FONT);
+        if !f.bmp.is_null() {
+            libc::free(f.bmp as *mut c_void);
+        }
+        if !f.width.is_null() {
+            libc::free(f.width as *mut c_void);
+        }
+        f.bmp = bmp;
+        f.width = widths;
+        true
+    }
+}
+
+fn font_glyph(u: u32) -> (*const u8, usize) {
+    unsafe {
+        let f = &*ptr::addr_of!(FONT);
+        if f.bmp.is_null() || u > 0xffff {
+            return (ptr::null(), 0);
+        }
+        let w = *f.width.add(u as usize) as usize;
+        if w == 0 {
+            return (ptr::null(), 0);
+        }
+        (f.bmp.add((u as usize) * 32), w)
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Dirty tracking / terminal grid helpers                              */
+/* ------------------------------------------------------------------ */
+
+unsafe fn mark(x: usize, y: usize) {
+    if x < COLS && y < ROWS {
+        (*(ptr::addr_of_mut!(DIRTY) as *mut [[bool; COLS]; ROWS]))[y][x] = true;
+    }
+}
+
+unsafe fn mark_all() {
+    let d = ptr::addr_of_mut!(DIRTY) as *mut [[bool; COLS]; ROWS];
+    for y in 0..ROWS {
+        for x in 0..COLS {
+            (*d)[y][x] = true;
+        }
+    }
+}
+
+unsafe fn mark_row(y: i32) {
+    if y < 0 || y >= ROWS as i32 {
+        return;
+    }
+    let d = ptr::addr_of_mut!(DIRTY) as *mut [[bool; COLS]; ROWS];
+    for x in 0..COLS {
+        (*d)[y as usize][x] = true;
+    }
+}
+
+unsafe fn grid() -> *mut [[Cell; COLS]; ROWS] {
+    if st().alt_active {
+        ptr::addr_of_mut!(ALT) as *mut [[Cell; COLS]; ROWS]
+    } else {
+        ptr::addr_of_mut!(MAIN) as *mut [[Cell; COLS]; ROWS]
+    }
+}
+
+unsafe fn cell_at(x: usize, y: usize) -> Cell {
+    (*grid())[y][x]
+}
+
+unsafe fn set_cell(x: usize, y: usize, c: Cell) {
+    (*grid())[y][x] = c;
+    mark(x, y);
+}
+
+unsafe fn mark_cell_wide(x: usize, y: usize) {
+    let c = cell_at(x, y);
+    mark(x, y);
+    if c.mode & ATTR_WIDE != 0 && x + 1 < COLS {
+        mark(x + 1, y);
+    }
+    if c.mode & ATTR_WDUMMY != 0 && x > 0 {
+        mark(x - 1, y);
+    }
+}
+
+unsafe fn clear_row(y: usize) {
+    let g = grid();
+    for x in 0..COLS {
+        (*g)[y][x] = BLANK;
+    }
+    mark_row(y as i32);
+}
+
+unsafe fn clear_cells(x1: i32, y: i32, x2: i32) {
+    if y < 0 || y >= ROWS as i32 {
+        return;
+    }
+    let g = grid();
+    let mut x = x1.max(0);
+    let end = x2.min(COLS as i32 - 1);
+    while x <= end {
+        (*g)[y as usize][x as usize] = BLANK;
+        mark(x as usize, y as usize);
+        x += 1;
+    }
+}
+
+fn tmoveto(x: i32, y: i32) {
+    unsafe {
+        let s = st();
+        s.cx = x.max(0).min(COLS as i32 - 1);
+        s.cy = y.max(0).min(ROWS as i32 - 1);
+        s.wrapnext = false;
+    }
+}
+
+fn scroll_up(n: i32) {
+    unsafe {
+        let s = st();
+        let top = s.top as usize;
+        let bot = s.bot as usize;
+        let n = n.max(1) as usize;
+        if top > bot {
+            return;
+        }
+        let count = bot - top + 1;
+        let n = n.min(count);
+        let g = grid();
+        for y in top..=(bot - n) {
+            (*g)[y] = (*g)[y + n];
+        }
+        for y in (bot + 1 - n)..=bot {
+            for x in 0..COLS {
+                (*g)[y][x] = BLANK;
+            }
+        }
+        for y in top..=bot {
+            mark_row(y as i32);
+        }
+    }
+}
+
+fn scroll_down(n: i32) {
+    unsafe {
+        let s = st();
+        let top = s.top as usize;
+        let bot = s.bot as usize;
+        let n = n.max(1) as usize;
+        if top > bot {
+            return;
+        }
+        let count = bot - top + 1;
+        let n = n.min(count);
+        let g = grid();
+        let mut y = bot;
+        while y >= top + n {
+            (*g)[y] = (*g)[y - n];
+            y -= 1;
+        }
+        for y in top..(top + n) {
+            for x in 0..COLS {
+                (*g)[y][x] = BLANK;
+            }
+        }
+        for y in top..=bot {
+            mark_row(y as i32);
+        }
+    }
+}
+
+fn linefeed() {
+    unsafe {
+        let s = st();
+        s.wrapnext = false;
+        let y = s.cy;
+        if y == s.bot {
+            scroll_up(1);
+        } else if y < ROWS as i32 - 1 {
+            s.cy = y + 1;
+        }
+    }
+}
+
+fn reverse_index() {
+    unsafe {
+        let s = st();
+        s.wrapnext = false;
+        let y = s.cy;
+        if y == s.top {
+            scroll_down(1);
+        } else if y > 0 {
+            s.cy = y - 1;
+        }
+    }
+}
+
+fn tabs_init(s: &mut State) {
+    for i in 0..COLS {
+        s.tabs[i] = i > 0 && i % TABSPACES == 0;
+    }
+}
+
+fn treset() {
+    unsafe {
+        let s = st();
+        s.cx = 0;
+        s.cy = 0;
+        s.attr = Attr::new();
+        s.saved = (0, 0, Attr::new());
+        s.top = 0;
+        s.bot = ROWS as i32 - 1;
+        s.wrapnext = false;
+        s.cursor_hidden = false;
+        s.alt_active = false;
+        s.modes = MODE_WRAP;
+        tabs_init(s);
+        for y in 0..ROWS {
+            for x in 0..COLS {
+                (*(ptr::addr_of_mut!(MAIN) as *mut [[Cell; COLS]; ROWS]))[y][x] = BLANK;
+                (*(ptr::addr_of_mut!(ALT) as *mut [[Cell; COLS]; ROWS]))[y][x] = BLANK;
+            }
+        }
+        mark_all();
+    }
+}
+
+/* Write one decoded codepoint at the cursor. */
+fn put_char(u: u32) {
+    unsafe {
+        let s = st();
+        if s.wrapnext {
+            s.wrapnext = false;
+            if s.modes & MODE_WRAP != 0 {
+                s.cx = 0;
+                linefeed();
+            }
+        }
+        let w = unicode_width(u) as i32;
+        if w == 2 && s.cx >= COLS as i32 - 1 {
+            if s.modes & MODE_WRAP != 0 {
+                s.cx = 0;
+                linefeed();
+            } else {
+                s.cx = COLS as i32 - 2;
+            }
+        }
+        let x = s.cx.max(0) as usize;
+        let y = s.cy.max(0) as usize;
+        let attr = s.attr;
+
+        if s.modes & MODE_INSERT != 0 {
+            /* Shift rest of the line right by w cells. */
+            let g = grid();
+            let mut i = COLS as i32 - 1;
+            while i >= x as i32 + w {
+                (*g)[y][i as usize] = (*g)[y][(i - w) as usize];
+                i -= 1;
+            }
+            for i in (x as i32)..(x as i32 + w) {
+                (*g)[y][i as usize] = BLANK;
+                mark(i as usize, y);
+            }
+        }
+
+        /* clean up wide characters that are being split */
+        let old = (*grid())[y][x];
+        if old.mode & ATTR_WDUMMY != 0 && x > 0 {
+            let p = (*grid())[y][x - 1];
+            if p.mode & ATTR_WIDE != 0 {
+                (*grid())[y][x - 1] = BLANK;
+                mark(x - 1, y);
+            }
+        }
+        if old.mode & ATTR_WIDE != 0 && x + 1 < COLS {
+            let p = (*grid())[y][x + 1];
+            if p.mode & ATTR_WDUMMY != 0 {
+                (*grid())[y][x + 1] = BLANK;
+                mark(x + 1, y);
+            }
+        }
+        if w == 2 && x + 1 < COLS {
+            let nxt = (*grid())[y][x + 1];
+            if nxt.mode & ATTR_WIDE != 0 && x + 2 < COLS {
+                if (*grid())[y][x + 2].mode & ATTR_WDUMMY != 0 {
+                    (*grid())[y][x + 2] = BLANK;
+                    mark(x + 2, y);
+                }
+            }
+        }
+
+        (*grid())[y][x] = Cell {
+            ch: u,
+            mode: attr.mode | if w == 2 { ATTR_WIDE } else { 0 },
+            fg: attr.fg,
+            bg: attr.bg,
+        };
+        mark(x, y);
+        if w == 2 && x + 1 < COLS {
+            (*grid())[y][x + 1] = Cell {
+                ch: 0,
+                mode: ATTR_WDUMMY,
+                fg: attr.fg,
+                bg: attr.bg,
+            };
+            mark(x + 1, y);
+        }
+        s.last_ch = u;
+
+        let nx = s.cx + w;
+        if nx >= COLS as i32 {
+            s.cx = COLS as i32 - 1;
+            if s.modes & MODE_WRAP != 0 {
+                s.wrapnext = true;
+            }
+        } else {
+            s.cx = nx;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* VT parser                                                           */
+/* ------------------------------------------------------------------ */
+
+fn ttywrite(sb: &[u8]) {
+    unsafe {
+        let fd = st().cmdfd;
+        if fd >= 0 {
+            let mut off = 0usize;
+            while off < sb.len() {
+                let n = libc::write(
+                    fd,
+                    sb[off..].as_ptr() as *const c_void,
+                    sb.len() - off,
+                );
+                if n <= 0 {
+                    break;
+                }
+                off += n as usize;
+            }
+        }
+    }
+}
+
+const VT102ID: &[u8] = b"\x1b[?6c";
+
+fn csi_reset(s: &mut State) {
+    s.csi_priv = 0;
+    s.csi_narg = 0;
+    s.csi_cur = 0;
+    s.csi_has = false;
+    s.csi_inter = false;
+    for i in 0..16 {
+        s.csi_args[i] = 0;
+    }
+}
+
+fn csi_arg(s: &State, i: usize, default: i32) -> i32 {
+    if i < s.csi_narg {
+        let v = s.csi_args[i];
+        if v == 0 {
+            default
+        } else {
+            v
+        }
+    } else {
+        default
+    }
+}
+
+fn cancel_wrap(s: &mut State) {
+    s.wrapnext = false;
+}
+
+fn tsetattr(args: &[i32]) {
+    unsafe {
+        let s = st();
+        let mut i = 0usize;
+        while i < args.len() {
+            let a = args[i];
+            match a {
+                0 => s.attr = Attr::new(),
+                1 => s.attr.mode |= ATTR_BOLD,
+                3 => s.attr.mode |= ATTR_ITALIC,
+                4 => s.attr.mode |= ATTR_UNDERLINE,
+                5 => s.attr.mode |= ATTR_BLINK,
+                7 => s.attr.mode |= ATTR_REVERSE,
+                21 | 22 => s.attr.mode &= !ATTR_BOLD,
+                23 => s.attr.mode &= !ATTR_ITALIC,
+                24 => s.attr.mode &= !ATTR_UNDERLINE,
+                25 => s.attr.mode &= !ATTR_BLINK,
+                27 => s.attr.mode &= !ATTR_REVERSE,
+                30..=37 => s.attr.fg = (a - 30) as u16,
+                39 => s.attr.fg = DEFAULT_FG,
+                40..=47 => s.attr.bg = (a - 40) as u16,
+                49 => s.attr.bg = DEFAULT_BG,
+                90..=97 => s.attr.fg = (a - 90 + 8) as u16,
+                100..=107 => s.attr.bg = (a - 100 + 8) as u16,
+                38 | 48 => {
+                    let is_fg = a == 38;
+                    if i + 2 < args.len() && args[i + 1] == 5 {
+                        let v = args[i + 2];
+                        if (0..=255).contains(&v) {
+                            if is_fg {
+                                s.attr.fg = v as u16;
+                            } else {
+                                s.attr.bg = v as u16;
+                            }
+                        }
+                        i += 2;
+                    } else if i + 4 < args.len() && args[i + 1] == 2 {
+                        let r = args[i + 2];
+                        let g = args[i + 3];
+                        let b = args[i + 4];
+                        if (0..=255).contains(&r) && (0..=255).contains(&g) && (0..=255).contains(&b) {
+                            let idx = nearest_color(r, g, b);
+                            if is_fg {
+                                s.attr.fg = idx;
+                            } else {
+                                s.attr.bg = idx;
+                            }
+                        }
+                        i += 4;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+fn csi_dispatch(s: &mut State, fin: u8) {
+    let priv_ch = s.csi_priv;
+    let narg = s.csi_narg;
+    let mut args = [0i32; 16];
+    for i in 0..narg.min(16) {
+        args[i] = s.csi_args[i];
+    }
+    let args = &args[..narg.min(16)];
+    match fin {
+        b'@' => {
+            /* ICH: insert blanks */
+            let n = csi_arg(s, 0, 1);
+            let x = s.cx as usize;
+            let y = s.cy as usize;
+            unsafe {
+                let g = grid();
+                let mut i = COLS as i32 - 1;
+                while i >= x as i32 + n {
+                    (*g)[y][i as usize] = (*g)[y][(i - n) as usize];
+                    i -= 1;
+                }
+                for i in x..((x + n as usize).min(COLS)) {
+                    (*g)[y][i] = BLANK;
+                }
+                mark_row(y as i32);
+            }
+        }
+        b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'f' | b'd' | b'`' | b'a' | b'e' => {
+            cancel_wrap(s);
+            let n = csi_arg(s, 0, 1);
+            match fin {
+                b'A' => tmoveto(s.cx, s.cy - n),
+                b'B' => tmoveto(s.cx, s.cy + n),
+                b'C' => tmoveto(s.cx + n, s.cy),
+                b'D' => tmoveto(s.cx - n, s.cy),
+                b'E' => tmoveto(0, s.cy + n),
+                b'F' => tmoveto(0, s.cy - n),
+                b'G' | b'`' => tmoveto(n - 1, s.cy),
+                b'd' => tmoveto(s.cx, n - 1),
+                b'H' | b'f' => {
+                    let cy = csi_arg(s, 0, 1) - 1;
+                    let cx = csi_arg(s, 1, 1) - 1;
+                    tmoveto(cx, cy);
+                }
+                b'a' => tmoveto(s.cx + n, s.cy),
+                b'e' => tmoveto(s.cx, s.cy + n),
+                _ => {}
+            }
+        }
+        b'J' => {
+            let n = if narg > 0 { s.csi_args[0] } else { 0 };
+            let cx = s.cx;
+            let cy = s.cy;
+            unsafe {
+                match n {
+                    0 => {
+                        clear_cells(cx, cy, COLS as i32 - 1);
+                        for y in (cy + 1)..ROWS as i32 {
+                            clear_row(y as usize);
+                        }
+                    }
+                    1 => {
+                        for y in 0..cy {
+                            clear_row(y as usize);
+                        }
+                        clear_cells(0, cy, cx);
+                    }
+                    _ => {
+                        for y in 0..ROWS {
+                            clear_row(y);
+                        }
+                    }
+                }
+            }
+        }
+        b'K' => {
+            let n = if narg > 0 { s.csi_args[0] } else { 0 };
+            let cx = s.cx;
+            let cy = s.cy;
+            unsafe {
+                match n {
+                    0 => clear_cells(cx, cy, COLS as i32 - 1),
+                    1 => clear_cells(0, cy, cx),
+                    _ => clear_cells(0, cy, COLS as i32 - 1),
+                }
+            }
+        }
+        b'L' => {
+            /* IL insert lines in scroll region */
+            let n = csi_arg(s, 0, 1);
+            let top = s.top;
+            let bot = s.bot;
+            let y = s.cy;
+            if y >= top && y <= bot {
+                let saved = (s.top, s.bot);
+                s.top = y;
+                scroll_down(n);
+                s.top = saved.0;
+                s.bot = saved.1;
+            }
+        }
+        b'M' => {
+            let n = csi_arg(s, 0, 1);
+            let top = s.top;
+            let bot = s.bot;
+            let y = s.cy;
+            if y >= top && y <= bot {
+                let saved = (s.top, s.bot);
+                s.top = y;
+                scroll_up(n);
+                s.top = saved.0;
+                s.bot = saved.1;
+            }
+        }
+        b'P' => {
+            let n = csi_arg(s, 0, 1).max(1) as usize;
+            let x = s.cx as usize;
+            let y = s.cy as usize;
+            unsafe {
+                let g = grid();
+                for i in x..COLS {
+                    (*g)[y][i] = if i + n < COLS { (*g)[y][i + n] } else { BLANK };
+                }
+                mark_row(y as i32);
+            }
+            cancel_wrap(s);
+        }
+        b'X' => {
+            let n = csi_arg(s, 0, 1).max(1) as usize;
+            let x = s.cx as usize;
+            let y = s.cy as usize;
+            unsafe {
+                let g = grid();
+                for i in x..(x + n).min(COLS) {
+                    (*g)[y][i] = BLANK;
+                }
+                mark_row(y as i32);
+            }
+        }
+        b'S' => scroll_up(csi_arg(s, 0, 1)),
+        b'T' => scroll_down(csi_arg(s, 0, 1)),
+        b'b' => {
+            /* REP: repeat last char n times */
+            let n = csi_arg(s, 0, 1).min(2000);
+            let ch = s.last_ch;
+            for _ in 0..n {
+                put_char(ch);
+            }
+        }
+        b'c' => {
+            if s.csi_priv == 0 && (narg == 0 || s.csi_args[0] == 0) {
+                ttywrite(VT102ID);
+            }
+        }
+        b'g' => {
+            let n = if narg > 0 { s.csi_args[0] } else { 0 };
+            match n {
+                0 => s.tabs[(s.cx.max(0) as usize).min(COLS - 1)] = false,
+                3 => {
+                    for i in 0..COLS {
+                        s.tabs[i] = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        b'h' | b'l' => {
+            let set = fin == b'h';
+            if priv_ch == b'?' {
+                for &a in args {
+                    match a {
+                        1 => {
+                            if set {
+                                s.modes |= MODE_APPKEYPAD;
+                            } else {
+                                s.modes &= !MODE_APPKEYPAD;
+                            }
+                        }
+                        3 => {
+                            /* DECCOLM: just clear screen */
+                            if set {
+                                treset();
+                            }
+                        }
+                        5 => {
+                            if set {
+                                s.modes |= MODE_REVERSE;
+                            } else {
+                                s.modes &= !MODE_REVERSE;
+                            }
+                            unsafe { mark_all() };
+                        }
+                        6 => {
+                            /* DECOM: ignore (home on set) */
+                            if set {
+                                tmoveto(0, 0);
+                            }
+                        }
+                        25 => {
+                            s.cursor_hidden = !set;
+                        }
+                        47 | 1047 => {
+                            if set {
+                                if !s.alt_active {
+                                    s.alt_active = true;
+                                    if a == 1047 {
+                                        unsafe {
+                                            for y in 0..ROWS {
+                                                for x in 0..COLS {
+                                                    (*grid())[y][x] = BLANK;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    unsafe { mark_all() };
+                                }
+                            } else if s.alt_active {
+                                s.alt_active = false;
+                                unsafe { mark_all() };
+                            }
+                        }
+                        1048 => {
+                            if set {
+                                s.saved = (s.cx, s.cy, s.attr);
+                            } else {
+                                let (x, y, at) = s.saved;
+                                s.attr = at;
+                                tmoveto(x, y);
+                            }
+                        }
+                        1049 => {
+                            if set {
+                                s.alt_saved = (s.cx, s.cy, s.attr);
+                                if !s.alt_active {
+                                    s.alt_active = true;
+                                    unsafe {
+                                        for y in 0..ROWS {
+                                            for x in 0..COLS {
+                                                (*grid())[y][x] = BLANK;
+                                            }
+                                        }
+                                        mark_all();
+                                    }
+                                }
+                                tmoveto(0, 0);
+                            } else if s.alt_active {
+                                s.alt_active = false;
+                                let (x, y, at) = s.alt_saved;
+                                s.attr = at;
+                                tmoveto(x, y);
+                                unsafe { mark_all() };
+                            }
+                        }
+                        1000 | 1002 | 1003 | 1006 => {
+                            if set {
+                                s.modes |= MODE_MOUSE;
+                            } else {
+                                s.modes &= !MODE_MOUSE;
+                            }
+                        }
+                        2004 => {
+                            if set {
+                                s.modes |= MODE_BRACKETED;
+                            } else {
+                                s.modes &= !MODE_BRACKETED;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                for &a in args {
+                    match a {
+                        4 => {
+                            if set {
+                                s.modes |= MODE_INSERT;
+                            } else {
+                                s.modes &= !MODE_INSERT;
+                            }
+                        }
+                        20 => {
+                            if set {
+                                s.modes |= MODE_CRLF;
+                            } else {
+                                s.modes &= !MODE_CRLF;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        b'm' => {
+            if priv_ch == 0 {
+                tsetattr(args);
+            }
+        }
+        b'n' => {
+            let n = if narg > 0 { s.csi_args[0] } else { 0 };
+            if s.csi_priv == 0 {
+                if n == 6 {
+                    let mut buf = [0u8; 32];
+                    let mut l = 0usize;
+                    let pre = b"\x1b[";
+                    for &c in pre {
+                        buf[l] = c;
+                        l += 1;
+                    }
+                    l = push_int(&mut buf, l, s.cy + 1);
+                    buf[l] = b';';
+                    l += 1;
+                    l = push_int(&mut buf, l, s.cx + 1);
+                    buf[l] = b'R';
+                    l += 1;
+                    ttywrite(&buf[..l]);
+                } else if n == 5 {
+                    ttywrite(b"\x1b[0n");
+                }
+            }
+        }
+        b'r' => {
+            let top = csi_arg(s, 0, 1) - 1;
+            let bot = csi_arg(s, 1, ROWS as i32) - 1;
+            let top = top.max(0).min(ROWS as i32 - 1);
+            let bot = bot.max(0).min(ROWS as i32 - 1);
+            if top < bot {
+                s.top = top;
+                s.bot = bot;
+            } else {
+                s.top = 0;
+                s.bot = ROWS as i32 - 1;
+            }
+            tmoveto(0, 0);
+        }
+        b's' => {
+            if priv_ch == 0 {
+                s.saved = (s.cx, s.cy, s.attr);
+            }
+        }
+        b'u' => {
+            if priv_ch == 0 {
+                let (x, y, at) = s.saved;
+                s.attr = at;
+                tmoveto(x, y);
+            }
+        }
+        b'Z' => {
+            /* CBT backward tab */
+            let n = csi_arg(s, 0, 1);
+            let mut x = s.cx as usize;
+            for _ in 0..n {
+                while x > 0 {
+                    x -= 1;
+                    if s.tabs[x] {
+                        break;
+                    }
+                }
+            }
+            tmoveto(x as i32, s.cy);
+        }
+        _ => {}
+    }
+}
+
+fn push_int(buf: &mut [u8], mut l: usize, mut v: i32) -> usize {
+    if v < 0 {
+        v = 0;
+    }
+    let mut tmp = [0u8; 12];
+    let mut n = 0usize;
+    loop {
+        tmp[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        if l < buf.len() {
+            buf[l] = tmp[n];
+            l += 1;
+        }
+    }
+    l
+}
+
+fn osc_dispatch(s: &mut State) {
+    let buf = &s.osc_buf[..s.osc_len];
+    /* OSC 10;? / 11;? / 4;idx;? */
+    if buf.starts_with(b"10;?") || buf.starts_with(b"11;?") {
+        let idx = if buf[1] == b'0' { DEFAULT_FG } else { DEFAULT_BG };
+        let (r, g, b) = palette_rgb(idx as usize);
+        let mut out = [0u8; 64];
+        let mut l = 0usize;
+        for &c in b"\x1b]" {
+            out[l] = c;
+            l += 1;
+        }
+        out[l] = b'1';
+        out[l + 1] = buf[1];
+        l += 2;
+        for &c in b";rgb:" {
+            out[l] = c;
+            l += 1;
+        }
+        l = push_hex2(&mut out, l, r);
+        l = push_hex2(&mut out, l, r);
+        out[l] = b'/';
+        l += 1;
+        l = push_hex2(&mut out, l, g);
+        l = push_hex2(&mut out, l, g);
+        out[l] = b'/';
+        l += 1;
+        l = push_hex2(&mut out, l, b);
+        l = push_hex2(&mut out, l, b);
+        out[l] = 0x07;
+        l += 1;
+        ttywrite(&out[..l]);
+    } else if buf.starts_with(b"4;") {
+        /* 4;idx;? */
+        let mut i = 2usize;
+        let mut idx = 0i32;
+        while i < buf.len() && buf[i] >= b'0' && buf[i] <= b'9' {
+            idx = idx * 10 + (buf[i] - b'0') as i32;
+            i += 1;
+        }
+        if i + 1 < buf.len() && buf[i] == b';' && buf[i + 1] == b'?' && (0..=255).contains(&idx) {
+            let (r, g, b) = palette_rgb(idx as usize);
+            let mut out = [0u8; 64];
+            let mut l = 0usize;
+            for &c in b"\x1b]4;" {
+                out[l] = c;
+                l += 1;
+            }
+            l = push_int(&mut out, l, idx);
+            for &c in b";rgb:" {
+                out[l] = c;
+                l += 1;
+            }
+            l = push_hex2(&mut out, l, r);
+            l = push_hex2(&mut out, l, r);
+            out[l] = b'/';
+            l += 1;
+            l = push_hex2(&mut out, l, g);
+            l = push_hex2(&mut out, l, g);
+            out[l] = b'/';
+            l += 1;
+            l = push_hex2(&mut out, l, b);
+            l = push_hex2(&mut out, l, b);
+            out[l] = 0x07;
+            l += 1;
+            ttywrite(&out[..l]);
+        }
+    }
+}
+
+fn push_hex2(buf: &mut [u8], l: usize, v: u32) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let v = v & 0xff;
+    buf[l] = HEX[(v >> 4) as usize];
+    buf[l + 1] = HEX[(v & 15) as usize];
+    l + 2
+}
+
+fn full_utf8(c: &[u8]) -> bool {
+    if c.is_empty() {
+        return false;
+    }
+    if c[0] < 0x80 {
+        return true;
+    }
+    let n = if c[0] >= 0xc2 && c[0] <= 0xdf {
+        2
+    } else if c[0] >= 0xe0 && c[0] <= 0xef {
+        3
+    } else if c[0] >= 0xf0 && c[0] <= 0xf4 {
+        4
+    } else {
+        return true;
+    };
+    if c.len() < n {
+        return false;
+    }
+    for i in 1..n {
+        if c[i] & 0xc0 != 0x80 {
+            return true; /* will decode as invalid */
+        }
+    }
+    true
+}
+
+fn decode_utf8(c: &[u8]) -> (u32, usize) {
+    let b0 = c[0];
+    if b0 < 0x80 {
+        return (b0 as u32, 1);
+    }
+    let (n, mut v): (usize, u32) = if b0 >= 0xc2 && b0 <= 0xdf {
+        (2, (b0 & 0x1f) as u32)
+    } else if b0 >= 0xe0 && b0 <= 0xef {
+        (3, (b0 & 0x0f) as u32)
+    } else if b0 >= 0xf0 && b0 <= 0xf4 {
+        (4, (b0 & 7) as u32)
+    } else {
+        return (0xfffd, 1);
+    };
+    if c.len() < n {
+        return (0xfffd, 1);
+    }
+    for i in 1..n {
+        if c[i] & 0xc0 != 0x80 {
+            return (0xfffd, 1);
+        }
+        v = (v << 6) | ((c[i] & 0x3f) as u32);
+    }
+    if (n == 3 && v < 0x800) || (n == 4 && v < 0x10000) || (0xd800..=0xdfff).contains(&v) || v > 0x10ffff
+    {
+        return (0xfffd, 1);
+    }
+    (v, n)
+}
+
+fn tputc(c: u8) {
+    unsafe {
+        let s = st();
+        match s.esc {
+            EscState::Ground => {}
+            EscState::Esc => {
+                match c {
+                    b'[' => {
+                        s.esc = EscState::Csi;
+                        csi_reset(s);
+                    }
+                    b']' => {
+                        s.esc = EscState::Osc;
+                        s.osc_len = 0;
+                    }
+                    b'P' | b'_' | b'^' => {
+                        s.esc = EscState::Str;
+                    }
+                    b'(' => {
+                        /* G0 charset: next selector char decides (0 = DEC graphics, B = ASCII) */
+                        s.esc = EscState::EscSkip;
+                        s.gfx_charset = false;
+                        /* mark that selector affects G0: encode via csi_priv sentinel */
+                        s.csi_priv = b'(';
+                    }
+                    b')' | b'*' | b'+' | b'#' | b'%' => {
+                        s.esc = EscState::EscSkip;
+                        s.csi_priv = 0;
+                    }
+                    b'7' => {
+                        s.saved = (s.cx, s.cy, s.attr);
+                        s.esc = EscState::Ground;
+                    }
+                    b'8' => {
+                        let (x, y, at) = s.saved;
+                        s.attr = at;
+                        tmoveto(x, y);
+                        s.esc = EscState::Ground;
+                    }
+                    b'D' => {
+                        linefeed();
+                        s.esc = EscState::Ground;
+                    }
+                    b'E' => {
+                        s.cx = 0;
+                        linefeed();
+                        s.esc = EscState::Ground;
+                    }
+                    b'M' => {
+                        reverse_index();
+                        s.esc = EscState::Ground;
+                    }
+                    b'H' => {
+                        s.tabs[(s.cx.max(0) as usize).min(COLS - 1)] = true;
+                        s.esc = EscState::Ground;
+                    }
+                    b'c' => {
+                        treset();
+                        s.esc = EscState::Ground;
+                    }
+                    b'=' => {
+                        s.modes |= MODE_APPKEYPAD;
+                        s.esc = EscState::Ground;
+                    }
+                    b'>' => {
+                        s.modes &= !MODE_APPKEYPAD;
+                        s.esc = EscState::Ground;
+                    }
+                    b'Z' => {
+                        /* DECID: reply same as DA */
+                        ttywrite(VT102ID);
+                        s.esc = EscState::Ground;
+                    }
+                    b'\\' => {
+                        s.esc = EscState::Ground;
+                    }
+                    0x20..=0x2f => {
+                        /* intermediate: stay in Esc? simple skip */
+                    }
+                    _ => {
+                        s.esc = EscState::Ground;
+                    }
+                }
+                return;
+            }
+            EscState::EscSkip => {
+                if s.csi_priv == b'(' {
+                    s.gfx_charset = c == b'0';
+                }
+                s.csi_priv = 0;
+                s.esc = EscState::Ground;
+                return;
+            }
+            EscState::Csi => {
+                if c == b'?' || c == b'>' || c == b'!' {
+                    s.csi_priv = c;
+                    return;
+                }
+                if c.is_ascii_digit() {
+                    if !s.csi_has {
+                        s.csi_has = true;
+                        s.csi_cur = 0;
+                    }
+                    s.csi_cur = s.csi_cur * 10 + (c - b'0') as i32;
+                    if s.csi_cur > 99999 {
+                        s.csi_cur = 99999;
+                    }
+                    return;
+                }
+                if c == b';' || c == b':' {
+                    if s.csi_narg < 16 {
+                        s.csi_args[s.csi_narg] = if s.csi_has { s.csi_cur } else { 0 };
+                        s.csi_narg += 1;
+                    }
+                    s.csi_cur = 0;
+                    s.csi_has = false;
+                    return;
+                }
+                if c >= 0x20 && c <= 0x2f {
+                    /* intermediate byte: ignore the whole sequence when final arrives */
+                    s.csi_inter = true;
+                    return;
+                }
+                if c >= 0x40 && c <= 0x7e {
+                    if s.csi_narg < 16 && (s.csi_has || s.csi_narg > 0) {
+                        s.csi_args[s.csi_narg] = if s.csi_has { s.csi_cur } else { 0 };
+                        s.csi_narg += 1;
+                    } else if s.csi_narg == 0 && s.csi_has {
+                        s.csi_args[0] = s.csi_cur;
+                        s.csi_narg = 1;
+                    }
+                    s.esc = EscState::Ground;
+                    if !s.csi_inter {
+                        csi_dispatch(s, c);
+                    }
+                    s.csi_inter = false;
+                    return;
+                }
+                if c == 0x1b {
+                    s.esc = EscState::Esc;
+                } else if c < 0x20 {
+                    /* control char inside CSI */
+                    control_char(c);
+                } else {
+                    s.esc = EscState::Ground;
+                }
+            }
+            EscState::Osc => {
+                if c == 0x07 {
+                    osc_dispatch(s);
+                    s.esc = EscState::Ground;
+                } else if c == 0x1b {
+                    s.esc = EscState::OscEsc;
+                } else if s.osc_len < s.osc_buf.len() {
+                    s.osc_buf[s.osc_len] = c;
+                    s.osc_len += 1;
+                } else {
+                    s.esc = EscState::Ground;
+                }
+            }
+            EscState::OscEsc => {
+                if c == b'\\' {
+                    osc_dispatch(s);
+                    s.esc = EscState::Ground;
+                } else {
+                    s.esc = EscState::Osc;
+                }
+            }
+            EscState::Str => {
+                if c == 0x1b {
+                    s.esc = EscState::StrEsc;
+                } else if c == 0x07 {
+                    s.esc = EscState::Ground;
+                }
+            }
+            EscState::StrEsc => {
+                if c == b'\\' {
+                    s.esc = EscState::Ground;
+                } else {
+                    s.esc = EscState::Str;
+                }
+            }
+        }
+
+        if s.esc != EscState::Ground {
+            return;
+        }
+
+        /* UTF-8 accumulation in ground state */
+        if c < 0x20 || c == 0x7f {
+            s.utf8_len = 0;
+            control_char(c);
+            return;
+        }
+        if c < 0x80 {
+            s.utf8_len = 0;
+            if s.gfx_charset && (0x60..=0x7e).contains(&c) {
+                const MAP: [u32; 31] = [
+                    0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0x00b0, 0x00b1,
+                    0x2424, 0x240b, 0x2518, 0x2510, 0x250c, 0x2514, 0x253c, 0x23ba,
+                    0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534, 0x252c,
+                    0x2502, 0x2264, 0x2265, 0x03c0, 0x2260, 0x00a3, 0x00b7,
+                ];
+                put_char(MAP[(c - 0x60) as usize]);
+            } else {
+                put_char(c as u32);
+            }
+            return;
+        }
+        s.utf8[s.utf8_len] = c;
+        s.utf8_len += 1;
+        if s.utf8_len >= 4 {
+            let (u, _) = decode_utf8(&s.utf8[..s.utf8_len]);
+            put_char(u);
+            s.utf8_len = 0;
+        } else if full_utf8(&s.utf8[..s.utf8_len]) {
+            let (u, n) = decode_utf8(&s.utf8[..s.utf8_len]);
+            put_char(u);
+            if n >= s.utf8_len {
+                s.utf8_len = 0;
+            } else {
+                let rem = s.utf8_len - n;
+                for i in 0..rem {
+                    s.utf8[i] = s.utf8[i + n];
+                }
+                s.utf8_len = rem;
+            }
+        }
+    }
+}
+
+fn control_char(c: u8) {
+    unsafe {
+        let s = st();
+        match c {
+            0x07 => {}
+            0x08 => {
+                s.wrapnext = false;
+                if s.cx > 0 {
+                    s.cx -= 1;
+                }
+            }
+            0x09 => {
+                let mut x = (s.cx.max(0) as usize).min(COLS - 1);
+                loop {
+                    x += 1;
+                    if x >= COLS {
+                        x = COLS - 1;
+                        break;
+                    }
+                    if s.tabs[x] {
+                        break;
+                    }
+                }
+                tmoveto(x as i32, s.cy);
+            }
+            0x0a | 0x0b | 0x0c => linefeed(),
+            0x0d => {
+                s.cx = 0;
+                s.wrapnext = false;
+            }
+            0x0e | 0x0f => {
+                /* SO/SI charset shift: ignored (UTF-8) */
+            }
+            0x1b => {
+                s.esc = EscState::Esc;
+            }
+            _ => {}
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering                                                           */
+/* ------------------------------------------------------------------ */
+
+unsafe fn compute_colors(cell: Cell, cursor: bool) -> (u16, u16) {
+    let s = st();
+    let mode_reverse = s.modes & MODE_REVERSE != 0;
+    let mut fgi: u16;
+    let mut bgi: u16;
+    let mut mode: u16;
+    if cursor {
+        mode = cell.mode & ATTR_WIDE;
+        if mode_reverse {
+            mode |= ATTR_REVERSE;
+            fgi = DEFAULT_CS;
+            bgi = DEFAULT_FG;
+        } else {
+            fgi = DEFAULT_BG;
+            bgi = DEFAULT_CS;
+        }
+    } else {
+        mode = cell.mode;
+        fgi = cell.fg;
+        bgi = cell.bg;
+    }
+    if mode & ATTR_BOLD != 0 {
+        if fgi <= 7 {
+            fgi += 8;
+        } else if (16..=195).contains(&fgi) {
+            fgi += 36;
+        } else if (232..=251).contains(&fgi) {
+            fgi += 4;
+        }
+    }
+    let mut fg_inv = false;
+    let mut bg_inv = false;
+    if mode_reverse {
+        if fgi == DEFAULT_FG {
+            fgi = DEFAULT_BG;
+        } else {
+            fg_inv = true;
+        }
+        if bgi == DEFAULT_BG {
+            bgi = DEFAULT_FG;
+        } else {
+            bg_inv = true;
+        }
+    }
+    let pal = ptr::addr_of!(PAL565) as *const u16;
+    let mut fg = *pal.add(fgi.min(257) as usize);
+    let mut bg = *pal.add(bgi.min(257) as usize);
+    if fg_inv {
+        fg = !fg;
+    }
+    if bg_inv {
+        bg = !bg;
+    }
+    if mode & ATTR_REVERSE != 0 {
+        core::mem::swap(&mut fg, &mut bg);
+    }
+    (fg, bg)
+}
+
+unsafe fn render_cell(x: usize, y: usize, cursor: bool) {
+    let cell = cell_at(x, y);
+    if cell.mode & ATTR_WDUMMY != 0 {
+        return;
+    }
+    let wide = cell.mode & ATTR_WIDE != 0 && x + 1 < COLS && cell_at(x + 1, y).mode & ATTR_WDUMMY != 0;
+    let cw = if wide { 2 } else { 1 };
+    let (fg, bg) = compute_colors(cell, cursor);
+    let x0 = x * CELL_W;
+    let y0 = y * CELL_H;
+    let w = cw * CELL_W;
+    let canvas = ptr::addr_of_mut!(CANVAS) as *mut u16;
+    for yy in 0..CELL_H {
+        let row = canvas.add((y0 + yy) * FB_W + x0);
+        for xx in 0..w {
+            *row.add(xx) = bg;
+        }
+    }
+    let (bmp, sw) = font_glyph(cell.ch);
+    if !bmp.is_null() && sw != 0 {
+        let rows = sw / 8;
+        for gy in 0..CELL_H {
+            let row = canvas.add((y0 + gy) * FB_W + x0);
+            for gx in 0..w {
+                let sx = gx * sw / w;
+                let byte = *bmp.add(gy * rows + sx / 8);
+                if byte & (0x80 >> (sx % 8)) != 0 {
+                    *row.add(gx) = fg;
+                }
+            }
+        }
+    } else {
+        /* visible missing-glyph box, like C draw_unicode */
+        for gy in 0..CELL_H {
+            let row = canvas.add((y0 + gy) * FB_W + x0);
+            for gx in 0..w {
+                let ink = gx > 0 && gx < w - 1 && gy > 0 && gy < CELL_H - 1
+                    && (gx == 1 || gx == w - 2 || gy == 1 || gy == CELL_H - 2);
+                if ink {
+                    *row.add(gx) = fg;
+                }
+            }
+        }
+    }
+    if cell.mode & ATTR_UNDERLINE != 0 && !cursor {
+        let row = canvas.add((y0 + CELL_H - 1) * FB_W + x0);
+        for gx in 0..w {
+            *row.add(gx) = fg;
+        }
+    }
+}
+
+unsafe fn render_all() {
+    let s = st();
+    let canvas = ptr::addr_of_mut!(CANVAS) as *mut u16;
+    let dirty = ptr::addr_of_mut!(DIRTY) as *mut [[bool; COLS]; ROWS];
+
+    let cur_vis = !s.cursor_hidden;
+    let mut cur_x = s.cx;
+    let mut cur_y = s.cy;
+    if cur_vis {
+        let c = cell_at(cur_x.max(0) as usize, cur_y.max(0) as usize);
+        if c.mode & ATTR_WDUMMY != 0 && cur_x > 0 {
+            cur_x -= 1;
+        }
+        let c2 = cell_at(cur_x.max(0) as usize, cur_y.max(0) as usize);
+        if c2.mode & ATTR_WIDE != 0 {
+            (*dirty)[cur_y.max(0) as usize][cur_x.max(0) as usize] = true;
+            if (cur_x as usize) + 1 < COLS {
+                (*dirty)[cur_y.max(0) as usize][(cur_x + 1) as usize] = true;
+            }
+        } else {
+            (*dirty)[cur_y.max(0) as usize][cur_x.max(0) as usize] = true;
+        }
+    }
+    if s.last_cur_valid {
+        (*dirty)[s.last_cur_y.max(0) as usize][s.last_cur_x.max(0) as usize] = true;
+        let c = cell_at(s.last_cur_x.max(0) as usize, s.last_cur_y.max(0) as usize);
+        if c.mode & ATTR_WIDE != 0 && (s.last_cur_x as usize) + 1 < COLS {
+            (*dirty)[s.last_cur_y.max(0) as usize][(s.last_cur_x + 1) as usize] = true;
+        }
+    }
+
+    for y in 0..ROWS {
+        let mut minx = COLS;
+        let mut maxx = 0usize;
+        let mut any = false;
+        for x in 0..COLS {
+            if (*dirty)[y][x] {
+                if !any {
+                    minx = x;
+                    any = true;
+                }
+                maxx = x;
+            }
+        }
+        if !any {
+            continue;
+        }
+        for x in minx..=maxx {
+            if !(*dirty)[y][x] {
+                continue;
+            }
+            let is_cur = cur_vis && y as i32 == cur_y && x as i32 == cur_x;
+            let cell = cell_at(x, y);
+            if cell.mode & ATTR_WDUMMY != 0 {
+                /* background of dummy half when cursor overlaps wide char */
+                if is_cur || (cur_vis && y as i32 == cur_y && x > 0 && x as i32 - 1 == cur_x) {
+                    let (_, bg) = compute_colors(cell, true);
+                    let x0 = x * CELL_W;
+                    let y0 = y * CELL_H;
+                    for yy in 0..CELL_H {
+                        let row = canvas.add((y0 + yy) * FB_W + x0);
+                        for xx in 0..CELL_W {
+                            *row.add(xx) = bg;
+                        }
+                    }
+                } else {
+                    render_cell(x, y, false);
+                }
+            } else {
+                render_cell(x, y, is_cur);
+            }
+            (*dirty)[y][x] = false;
+        }
+        /* flush this row's span to the framebuffer */
+        flush_row(y, minx, maxx);
+    }
+    s.last_cur_valid = cur_vis;
+    s.last_cur_x = cur_x;
+    s.last_cur_y = cur_y;
+}
+
+unsafe fn flush_row(y: usize, minx: usize, maxx: usize) {
+    let s = st();
+    if s.fb_mem.is_null() {
+        return;
+    }
+    let full_span = minx == 0 && maxx + 1 >= COLS;
+    let x0 = minx * CELL_W;
+    let x1 = ((maxx + 1) * CELL_W).min(FB_W);
+    let canvas = ptr::addr_of!(CANVAS) as *const u16;
+    for py in 0..CELL_H {
+        let yy = y * CELL_H + py;
+        let src = canvas.add(yy * FB_W + x0);
+        let dst = s.fb_mem.add(
+            (s.fb_origin_y + yy) * s.fb_line + (s.fb_origin_x + x0) * 2,
+        ) as *mut u16;
+        ptr::copy_nonoverlapping(src, dst, x1 - x0);
+        let _ = full_span;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Framebuffer / console                                               */
+/* ------------------------------------------------------------------ */
+
+unsafe fn fb_init() -> bool {
+    let s = st();
+    let fd = libc::open(b"/dev/fb0\0".as_ptr() as *const c_char, libc::O_RDWR);
+    if fd < 0 {
+        return false;
+    }
+    let mut var: FbVar = core::mem::zeroed();
+    let mut fix: FbFix = core::mem::zeroed();
+    if libc::ioctl(fd, FBIOGET_VSCREENINFO as _, &mut var as *mut FbVar as *mut c_void) < 0
+        || libc::ioctl(fd, FBIOGET_FSCREENINFO as _, &mut fix as *mut FbFix as *mut c_void) < 0
+    {
+        libc::close(fd);
+        return false;
+    }
+    if var.bits_per_pixel != 16 || var.xres < FB_W as u32 || var.yres < FB_H as u32 {
+        libc::close(fd);
+        return false;
+    }
+    let mut size = fix.smem_len as usize;
+    if size == 0 {
+        size = fix.line_length as usize * var.yres_virtual as usize;
+    }
+    let mem = libc::mmap(
+        ptr::null_mut(),
+        size,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_SHARED,
+        fd,
+        0,
+    );
+    if mem == libc::MAP_FAILED {
+        libc::close(fd);
+        return false;
+    }
+    s.fb_fd = fd;
+    s.fb_mem = mem as *mut u8;
+    s.fb_size = size;
+    s.fb_line = fix.line_length as usize;
+    s.fb_bpp = 16;
+    s.fb_origin_x = (var.xres as usize - FB_W) / 2;
+    s.fb_origin_y = (var.yres as usize - FB_H) / 2;
+    true
+}
+
+unsafe fn fb_fill_black() {
+    let s = st();
+    if s.fb_mem.is_null() {
+        return;
+    }
+    ptr::write_bytes(s.fb_mem, 0, s.fb_size);
+}
+
+fn console_graphics(on: bool) {
+    let s = unsafe { st() };
+    unsafe {
+        if on {
+            if s.console_tty_fd < 0 {
+                s.console_tty_fd = libc::open(
+                    b"/dev/tty0\0".as_ptr() as *const c_char,
+                    libc::O_RDWR | libc::O_NOCTTY,
+                );
+            }
+            if s.console_tty_fd >= 0 {
+                write_fd(s.console_tty_fd, b"\x1b[?25l");
+                libc::ioctl(s.console_tty_fd, KDSETMODE as _, KD_GRAPHICS as libc::c_ulong);
+            }
+        } else if s.console_tty_fd >= 0 {
+            libc::ioctl(s.console_tty_fd, KDSETMODE as _, KD_TEXT as libc::c_ulong);
+            write_fd(s.console_tty_fd, b"\x1b[?25h");
+            libc::close(s.console_tty_fd);
+            s.console_tty_fd = -1;
+        }
+    }
+}
+
+fn fb_close() {
+    let s = unsafe { st() };
+    unsafe {
+        if !s.fb_mem.is_null() {
+            libc::munmap(s.fb_mem as *mut c_void, s.fb_size);
+            s.fb_mem = ptr::null_mut();
+        }
+        if s.fb_fd >= 0 {
+            libc::close(s.fb_fd);
+            s.fb_fd = -1;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Keyboard                                                            */
+/* ------------------------------------------------------------------ */
+
+fn key_char(code: u16, shift: bool) -> u8 {
+    let s = unsafe { st() };
+    let upper = shift ^ s.caps;
+    let (base, sh): (u8, u8) = match code {
+        KEY_1 => (b'1', b'!'),
+        KEY_2 => (b'2', b'@'),
+        KEY_3 => (b'3', b'#'),
+        KEY_4 => (b'4', b'$'),
+        KEY_5 => (b'5', b'%'),
+        KEY_6 => (b'6', b'^'),
+        KEY_7 => (b'7', b'&'),
+        KEY_8 => (b'8', b'*'),
+        KEY_9 => (b'9', b'('),
+        KEY_0 => (b'0', b')'),
+        KEY_MINUS => (b'-', b'_'),
+        KEY_EQUAL => (b'=', b'+'),
+        KEY_Q => (b'q', b'Q'),
+        KEY_W => (b'w', b'W'),
+        KEY_E => (b'e', b'E'),
+        KEY_R => (b'r', b'R'),
+        KEY_T => (b't', b'T'),
+        KEY_Y => (b'y', b'Y'),
+        KEY_U => (b'u', b'U'),
+        KEY_I => (b'i', b'I'),
+        KEY_O => (b'o', b'O'),
+        KEY_P => (b'p', b'P'),
+        KEY_LEFTBRACE => (b'[', b'{'),
+        KEY_RIGHTBRACE => (b']', b'}'),
+        KEY_A => (b'a', b'A'),
+        KEY_S => (b's', b'S'),
+        KEY_D => (b'd', b'D'),
+        KEY_F => (b'f', b'F'),
+        KEY_G => (b'g', b'G'),
+        KEY_H => (b'h', b'H'),
+        KEY_J => (b'j', b'J'),
+        KEY_K => (b'k', b'K'),
+        KEY_L => (b'l', b'L'),
+        KEY_SEMICOLON => (b';', b':'),
+        KEY_APOSTROPHE => (b'\'', b'"'),
+        KEY_GRAVE => (b'`', b'~'),
+        KEY_BACKSLASH => (b'\\', b'|'),
+        KEY_Z => (b'z', b'Z'),
+        KEY_X => (b'x', b'X'),
+        KEY_C => (b'c', b'C'),
+        KEY_V => (b'v', b'V'),
+        KEY_B => (b'b', b'B'),
+        KEY_N => (b'n', b'N'),
+        KEY_M => (b'm', b'M'),
+        KEY_COMMA => (b',', b'<'),
+        KEY_DOT => (b'.', b'>'),
+        KEY_SLASH => (b'/', b'?'),
+        KEY_SPACE => (b' ', b' '),
+        KEY_KPASTERISK => (b'*', b'*'),
+        KEY_KPPLUS => (b'+', b'+'),
+        KEY_KPMINUS => (b'-', b'-'),
+        KEY_KPDOT => (b'.', b'.'),
+        KEY_KPSLASH => (b'/', b'/'),
+        KEY_KP0 => (b'0', b'0'),
+        KEY_KP1 => (b'1', b'1'),
+        KEY_KP2 => (b'2', b'2'),
+        KEY_KP3 => (b'3', b'3'),
+        KEY_KP4 => (b'4', b'4'),
+        KEY_KP5 => (b'5', b'5'),
+        KEY_KP6 => (b'6', b'6'),
+        KEY_KP7 => (b'7', b'7'),
+        KEY_KP8 => (b'8', b'8'),
+        KEY_KP9 => (b'9', b'9'),
+        _ => return 0,
+    };
+    if upper {
+        sh
+    } else {
+        base
+    }
+}
+
+fn ctrl_code(c: u8) -> u8 {
+    match c {
+        b'a'..=b'z' => c - b'a' + 1,
+        b'A'..=b'Z' => c - b'A' + 1,
+        b'@' => 0,
+        b'[' => 0x1b,
+        b'\\' => 0x1c,
+        b']' => 0x1d,
+        b'^' => 0x1e,
+        b'_' => 0x1f,
+        b'?' => 0x7f,
+        _ => 0,
+    }
+}
+
+fn handle_key_event(code: u16, value: i32) {
+    unsafe {
+        let s = st();
+        if value == 0 {
+            match code {
+                KEY_LEFTSHIFT => s.shift_l = false,
+                KEY_RIGHTSHIFT => s.shift_r = false,
+                KEY_LEFTCTRL => s.ctrl_l = false,
+                KEY_RIGHTCTRL => s.ctrl_r = false,
+                KEY_LEFTALT => s.alt_l = false,
+                KEY_RIGHTALT => s.alt_r = false,
+                _ => {}
+            }
+            return;
+        }
+        match code {
+            KEY_LEFTSHIFT => {
+                s.shift_l = true;
+                return;
+            }
+            KEY_RIGHTSHIFT => {
+                s.shift_r = true;
+                return;
+            }
+            KEY_LEFTCTRL => {
+                s.ctrl_l = true;
+                return;
+            }
+            KEY_RIGHTCTRL => {
+                s.ctrl_r = true;
+                return;
+            }
+            KEY_LEFTALT => {
+                s.alt_l = true;
+                return;
+            }
+            KEY_RIGHTALT => {
+                s.alt_r = true;
+                return;
+            }
+            KEY_CAPSLOCK => {
+                if value == 1 {
+                    s.caps = !s.caps;
+                }
+                return;
+            }
+            KEY_NUMLOCK => {
+                if value == 1 {
+                    s.numlock = !s.numlock;
+                }
+                return;
+            }
+            _ => {}
+        }
+        let shift = s.shift_l || s.shift_r;
+        let ctrl = s.ctrl_l || s.ctrl_r;
+        let alt = s.alt_l || s.alt_r;
+        let app = s.modes & MODE_APPKEYPAD != 0;
+        let mut buf = [0u8; 32];
+        let mut l = 0usize;
+        match code {
+            KEY_ENTER | KEY_KPENTER => {
+                if alt {
+                    buf[l] = 0x1b;
+                    l += 1;
+                }
+                if s.modes & MODE_CRLF != 0 {
+                    buf[l] = b'\r';
+                    buf[l + 1] = b'\n';
+                    l += 2;
+                } else {
+                    buf[l] = b'\r';
+                    l += 1;
+                }
+            }
+            KEY_BACKSPACE => {
+                if alt {
+                    buf[l] = 0x1b;
+                    l += 1;
+                }
+                buf[l] = 0x7f;
+                l += 1;
+            }
+            KEY_TAB => {
+                if shift {
+                    for &c in b"\x1b[Z" {
+                        buf[l] = c;
+                        l += 1;
+                    }
+                } else {
+                    buf[l] = b'\t';
+                    l += 1;
+                }
+            }
+            KEY_ESC => {
+                buf[l] = 0x1b;
+                l += 1;
+            }
+            KEY_UP | KEY_DOWN | KEY_RIGHT | KEY_LEFT => {
+                let letter = match code {
+                    KEY_UP => b'A',
+                    KEY_DOWN => b'B',
+                    KEY_RIGHT => b'C',
+                    _ => b'D',
+                };
+                if alt || ctrl {
+                    for &c in b"\x1b[1;" {
+                        buf[l] = c;
+                        l += 1;
+                    }
+                    buf[l] = b'1' + (1 + if shift { 1 } else { 0 } + if alt { 2 } else { 0 } + if ctrl { 4 } else { 0 });
+                    l += 1;
+                    buf[l] = letter;
+                    l += 1;
+                } else if shift {
+                    for &c in b"\x1b[" {
+                        buf[l] = c;
+                        l += 1;
+                    }
+                    buf[l] = letter - b'A' + b'a';
+                    l += 1;
+                } else if app {
+                    buf[l] = 0x1b;
+                    buf[l + 1] = b'O';
+                    buf[l + 2] = letter;
+                    l += 3;
+                } else {
+                    buf[l] = 0x1b;
+                    buf[l + 1] = b'[';
+                    buf[l + 2] = letter;
+                    l += 3;
+                }
+            }
+            KEY_INSERT | KEY_DELETE | KEY_HOME | KEY_END | KEY_PAGEUP | KEY_PAGEDOWN => {
+                if alt {
+                    buf[l] = 0x1b;
+                    l += 1;
+                }
+                let seq: &[u8] = match code {
+                    KEY_INSERT => b"\x1b[2~",
+                    KEY_DELETE => b"\x1b[3~",
+                    KEY_HOME => b"\x1b[1~",
+                    KEY_END => b"\x1b[4~",
+                    KEY_PAGEUP => b"\x1b[5~",
+                    _ => b"\x1b[6~",
+                };
+                for &c in seq {
+                    buf[l] = c;
+                    l += 1;
+                }
+            }
+            KEY_F1 | KEY_F2 | KEY_F3 | KEY_F4 => {
+                if alt {
+                    buf[l] = 0x1b;
+                    l += 1;
+                }
+                buf[l] = 0x1b;
+                buf[l + 1] = b'O';
+                buf[l + 2] = match code {
+                    KEY_F1 => b'P',
+                    KEY_F2 => b'Q',
+                    KEY_F3 => b'R',
+                    _ => b'S',
+                };
+                l += 3;
+            }
+            KEY_F5 | KEY_F6 | KEY_F7 | KEY_F8 | KEY_F9 | KEY_F10 | KEY_F11 | KEY_F12 => {
+                if alt {
+                    buf[l] = 0x1b;
+                    l += 1;
+                }
+                let num: &[u8] = match code {
+                    KEY_F5 => b"\x1b[15~",
+                    KEY_F6 => b"\x1b[17~",
+                    KEY_F7 => b"\x1b[18~",
+                    KEY_F8 => b"\x1b[19~",
+                    KEY_F9 => b"\x1b[20~",
+                    KEY_F10 => b"\x1b[21~",
+                    KEY_F11 => b"\x1b[23~",
+                    _ => b"\x1b[24~",
+                };
+                for &c in num {
+                    buf[l] = c;
+                    l += 1;
+                }
+            }
+            _ => {
+                let ch = key_char(code, shift);
+                if ch == 0 {
+                    return;
+                }
+                if ctrl {
+                    let c = ctrl_code(ch);
+                    if c != 0 {
+                        if alt {
+                            buf[l] = 0x1b;
+                            l += 1;
+                        }
+                        buf[l] = c;
+                        l += 1;
+                    }
+                } else {
+                    if alt {
+                        buf[l] = 0x1b;
+                        l += 1;
+                    }
+                    buf[l] = ch;
+                    l += 1;
+                }
+            }
+        }
+        if l > 0 {
+            ttywrite(&buf[..l]);
+        }
+    }
+}
+
+fn open_input() -> bool {
+    unsafe {
+        let s = st();
+        for i in 0..16 {
+            let mut path = [0u8; 32];
+            let pre = b"/dev/input/event";
+            for j in 0..pre.len() {
+                path[j] = pre[j];
+            }
+            let mut n = pre.len();
+            if i >= 10 {
+                path[n] = b'0' + (i / 10) as u8;
+                n += 1;
+            }
+            path[n] = b'0' + (i % 10) as u8;
+            n += 1;
+            path[n] = 0;
+            let fd = libc::open(
+                path.as_ptr() as *const c_char,
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+            );
+            if fd < 0 {
+                continue;
+            }
+            let mut name = [0u8; 64];
+            let mut req: u32;
+            #[cfg(target_arch = "mips")]
+            {
+                req = (2u32 << 29) | (63u32 << 16) | (0x45 << 8) | 0x06;
+            }
+            #[cfg(not(target_arch = "mips"))]
+            {
+                req = (2u32 << 30) | (63u32 << 16) | (0x45 << 8) | 0x06;
+            }
+            if libc::ioctl(fd, req as _, name.as_mut_ptr() as *mut c_void) >= 0 {
+                let l = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                let nm = &name[..l];
+                if nm == b"D2 Keyboard" || nm == b"d8key" || nm == b"d88kbd" || nm == b"N8 Keypad" {
+                    s.input_fd = fd;
+                    return true;
+                }
+            }
+            libc::close(fd);
+        }
+        false
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* PTY / shell                                                         */
+/* ------------------------------------------------------------------ */
+
+extern "C" {
+    fn posix_openpt(flags: c_int) -> c_int;
+    fn grantpt(fd: c_int) -> c_int;
+    fn unlockpt(fd: c_int) -> c_int;
+    fn ptsname_r(fd: c_int, buf: *mut c_char, buflen: usize) -> c_int;
+    static environ: *const *const c_char;
+}
+
+static mut OPT_CMD: *const *const c_char = ptr::null();
+static mut SHELL_PATH: [u8; 128] = [0; 128];
+
+unsafe fn cstr_len(p: *const c_char) -> usize {
+    let mut n = 0usize;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    n
+}
+
+unsafe fn cstr_bytes_slice<'a>(p: *const c_char) -> &'a [u8] {
+    let n = cstr_len(p);
+    core::slice::from_raw_parts(p as *const u8, n)
+}
+
+fn tty_new() -> bool {
+    unsafe {
+        let s = st();
+        let m = posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        if m < 0 {
+            return false;
+        }
+        if grantpt(m) < 0 || unlockpt(m) < 0 {
+            libc::close(m);
+            return false;
+        }
+        let mut name = [0i8; 128];
+        if ptsname_r(m, name.as_mut_ptr(), name.len()) != 0 {
+            libc::close(m);
+            return false;
+        }
+        let slave = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+        if slave < 0 {
+            libc::close(m);
+            return false;
+        }
+        let ws = libc::winsize {
+            ws_row: ROWS as u16,
+            ws_col: COLS as u16,
+            ws_xpixel: FB_W as u16,
+            ws_ypixel: FB_H as u16,
+        };
+        libc::ioctl(slave, libc::TIOCSWINSZ, &ws);
+        /* UTF-8 erase in the kernel line discipline (IUTF8 = 0x4000). */
+        let mut tio: libc::termios = core::mem::zeroed();
+        if libc::tcgetattr(slave, &mut tio) == 0 {
+            tio.c_iflag |= 0x4000;
+            libc::tcsetattr(slave, libc::TCSANOW, &tio);
+        }
+
+        let pid = libc::fork();
+        if pid < 0 {
+            libc::close(m);
+            libc::close(slave);
+            return false;
+        }
+        if pid == 0 {
+            /* child */
+            libc::setsid();
+            libc::dup2(slave, 0);
+            libc::dup2(slave, 1);
+            libc::dup2(slave, 2);
+            libc::ioctl(slave, libc::TIOCSCTTY, 0);
+            if slave > 2 {
+                libc::close(slave);
+            }
+            libc::close(m);
+            exec_sh();
+            libc::_exit(1);
+        }
+        libc::close(slave);
+        s.cmdfd = m;
+        s.child = pid;
+        true
+    }
+}
+
+unsafe fn exec_sh() -> ! {
+    /* Mirror C execsh(): environment for the shell. */
+    libc::unsetenv(b"COLUMNS\0".as_ptr() as *const c_char);
+    libc::unsetenv(b"LINES\0".as_ptr() as *const c_char);
+    libc::unsetenv(b"TERMCAP\0".as_ptr() as *const c_char);
+
+    let pw = libc::getpwuid(libc::getuid());
+    let mut home_ptr: *const c_char = b"/\0".as_ptr() as *const c_char;
+    if !pw.is_null() {
+        let p = &*pw;
+        libc::setenv(
+            b"LOGNAME\0".as_ptr() as *const c_char,
+            p.pw_name,
+            1,
+        );
+        libc::setenv(b"USER\0".as_ptr() as *const c_char, p.pw_name, 1);
+        libc::setenv(b"SHELL\0".as_ptr() as *const c_char, p.pw_shell, 0);
+        libc::setenv(b"HOME\0".as_ptr() as *const c_char, p.pw_dir, 0);
+        if !p.pw_dir.is_null() {
+            home_ptr = p.pw_dir;
+        }
+    }
+    libc::chdir(home_ptr);
+    libc::setenv(
+        b"TERM\0".as_ptr() as *const c_char,
+        b"st-256color\0".as_ptr() as *const c_char,
+        1,
+    );
+    let ps1 = b"\\[\\033[32m\\]\\W\\[\\033[00m\\]\\$ \0";
+    libc::setenv(
+        b"PS1\0".as_ptr() as *const c_char,
+        ps1.as_ptr() as *const c_char,
+        1,
+    );
+    libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    libc::signal(libc::SIGHUP, libc::SIG_DFL);
+    libc::signal(libc::SIGINT, libc::SIG_DFL);
+    libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+
+    if !OPT_CMD.is_null() {
+        let argv = OPT_CMD;
+        libc::execvp(*argv, argv);
+    } else {
+        /* shell: $SHELL or /bin/sh */
+        let shell = libc::getenv(b"SHELL\0".as_ptr() as *const c_char);
+        let sp: *const c_char = if !shell.is_null() && *shell != 0 {
+            shell
+        } else {
+            b"/bin/sh\0".as_ptr() as *const c_char
+        };
+        let args: [*const c_char; 3] = [sp, b"-i\0".as_ptr() as *const c_char, ptr::null()];
+        libc::execvp(sp, args.as_ptr());
+    }
+    libc::_exit(1);
+}
+
+/* ------------------------------------------------------------------ */
+/* Signals / cleanup                                                   */
+/* ------------------------------------------------------------------ */
+
+extern "C" fn on_sigchld(_sig: c_int) {
+    unsafe {
+        CHILD_GONE = true;
+    }
+}
+
+extern "C" fn on_quit(_sig: c_int) {
+    unsafe {
+        QUIT = true;
+    }
+}
+
+fn cleanup() {
+    console_graphics(false);
+    fb_close();
+    let s = unsafe { st() };
+    unsafe {
+        if s.cmdfd >= 0 {
+            libc::close(s.cmdfd);
+            s.cmdfd = -1;
+        }
+        if s.input_fd >= 0 {
+            libc::close(s.input_fd);
+            s.input_fd = -1;
+        }
+        if s.iofd >= 0 {
+            libc::close(s.iofd);
+            s.iofd = -1;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* BMP dump (for --selftest)                                           */
+/* ------------------------------------------------------------------ */
+
+fn bmp32(p: &mut [u8], v: u32) {
+    p[0] = v as u8;
+    p[1] = (v >> 8) as u8;
+    p[2] = (v >> 16) as u8;
+    p[3] = (v >> 24) as u8;
+}
+
+unsafe fn write_canvas_bmp(path: *const c_char) -> bool {
+    let w = FB_W as u32;
+    let h = FB_H as u32;
+    let stride = w * 3;
+    let size = 54 + stride * h;
+    let mut hdr = [0u8; 54];
+    hdr[0] = b'B';
+    hdr[1] = b'M';
+    bmp32(&mut hdr[2..], size);
+    bmp32(&mut hdr[10..], 54);
+    bmp32(&mut hdr[14..], 40);
+    bmp32(&mut hdr[18..], w);
+    bmp32(&mut hdr[22..], h);
+    hdr[26] = 1;
+    hdr[28] = 24;
+    bmp32(&mut hdr[34..], stride * h);
+    bmp32(&mut hdr[38..], 2835);
+    bmp32(&mut hdr[42..], 2835);
+    let fd = libc::open(
+        path,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        0o644 as c_uint,
+    );
+    if fd < 0 {
+        return false;
+    }
+    write_fd(fd, &hdr);
+    let canvas = ptr::addr_of!(CANVAS) as *const u16;
+    let mut row = [0u8; (FB_W * 3)];
+    for y in (0..FB_H).rev() {
+        for x in 0..FB_W {
+            let c = *canvas.add(y * FB_W + x);
+            let r = ((c >> 11) & 0x1f) as u32 * 255 / 31;
+            let g = ((c >> 5) & 0x3f) as u32 * 255 / 63;
+            let b = (c & 0x1f) as u32 * 255 / 31;
+            row[x * 3] = b as u8;
+            row[x * 3 + 1] = g as u8;
+            row[x * 3 + 2] = r as u8;
+        }
+        write_fd(fd, &row);
+    }
+    libc::close(fd);
+    true
+}
+
+/* ------------------------------------------------------------------ */
+/* CLI / main                                                          */
+/* ------------------------------------------------------------------ */
+
+fn usage() -> ! {
+    write_fd(
+        1,
+        b"st 0.3 (c) 2010-2012 st engineers\nusage: st [-v] [-c class] [-f unifont.hex] [-o file] [-t title] [-e command ...]\n",
+    );
+    unsafe { libc::exit(1) }
+}
+
+fn resolve_exe_dir(buf: &mut [u8; 512]) -> usize {
+    unsafe {
+        let n = libc::readlink(
+            b"/proc/self/exe\0".as_ptr() as *const c_char,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len() - 1,
+        );
+        if n <= 0 {
+            return 0;
+        }
+        let mut len = n as usize;
+        while len > 0 && buf[len - 1] != b'/' {
+            len -= 1;
+        }
+        len
+    }
+}
+
+fn feed_bytes(data: &[u8]) {
+    for &c in data {
+        tputc(c);
+    }
+}
+
+fn selftest(path: *const c_char) -> bool {
+    unsafe {
+        treset();
+        let test: &str = "\x1b[1;37;44m st-rust no_std terminal \x1b[0m  \x1b[31mred\x1b[32m green\x1b[33m yellow\x1b[34m blue\x1b[35m magenta\x1b[36m cyan\x1b[37m white\r\n\
+\x1b[1mbold\x1b[0m \x1b[7mreverse\x1b[0m \x1b[4munderline\x1b[0m truecolor: \x1b[38;2;255;128;0morange\x1b[0m \x1b[48;2;30;60;120m\x1b[38;2;255;255;255m panel \x1b[0m\r\n\
+中文测试 UTF-8 宽字符: 你好，世界！ 繁體 日本語 한국어\r\n\
+box: \x1b(0lqqqqk\r\n   x  x\r\n   mqqqqj\x1b(B\r\n\
+tab:\tA\tB\tC\r\n\
+\x1b[10;5Hposition (10,5) \x1b[Kclear-to-eol\r\n\
+\x1b[2;60H\x1b[48;5;236m\x1b[38;5;69m 256-color bg/fg \x1b[0m";
+        feed_bytes(test.as_bytes());
+        render_all();
+        write_canvas_bmp(path)
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    unsafe {
+        write_fd(2, b"st: panic\n");
+        cleanup();
+        libc::_exit(134);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
+    let mut state = State::new();
+    unsafe {
+        ST_PTR = &mut state as *mut State;
+    }
+    init_colormap();
+    let mut s = unsafe { st() };
+    s.top = 0;
+    s.bot = ROWS as i32 - 1;
+    s.modes = MODE_WRAP;
+    tabs_init(s);
+
+    let mut font_opt: *const c_char = ptr::null();
+    let mut io_opt: *const c_char = ptr::null();
+    let mut selftest_path: *const c_char = ptr::null();
+    let mut i = 1i32;
+    while i < argc {
+        let a = unsafe { cstr_bytes_slice(*argv.offset(i as isize)) };
+        if a == b"-f" && i + 1 < argc {
+            i += 1;
+            font_opt = unsafe { *argv.offset(i as isize) };
+        } else if a == b"-o" && i + 1 < argc {
+            i += 1;
+            io_opt = unsafe { *argv.offset(i as isize) };
+        } else if a == b"-c" || a == b"-t" || a == b"-g" {
+            i += 1; /* ignore argument value */
+        } else if a == b"-e" {
+            if i + 1 < argc {
+                unsafe {
+                    OPT_CMD = argv.offset(i as isize + 1);
+                }
+            }
+            break;
+        } else if a == b"--selftest" && i + 1 < argc {
+            i += 1;
+            selftest_path = unsafe { *argv.offset(i as isize) };
+        } else if a == b"-h" || a == b"--help" {
+            usage();
+        } else if a == b"-v" {
+            usage();
+        } else {
+            usage();
+        }
+        i += 1;
+    }
+
+    /* Wait: -v in st prints usage and exits (C: case 'v': default: die(USAGE)); fine. */
+
+    /* Font: -f, ST_FONT, <exe dir>/fonts/unifont.hex, ./fonts/unifont.hex */
+    let mut loaded = false;
+    unsafe {
+        if !font_opt.is_null() {
+            loaded = load_unifont(font_opt);
+        }
+        if !loaded {
+            let mut envp: *const c_char = ptr::null();
+            let st_font = b"ST_FONT\0".as_ptr() as *const c_char;
+            envp = libc::getenv(st_font);
+            if !envp.is_null() {
+                loaded = load_unifont(envp);
+            }
+            if !loaded {
+                let mut dir = [0u8; 512];
+                let dlen = resolve_exe_dir(&mut dir);
+                let mut path = [0u8; 560];
+                let suffix = b"/fonts/unifont.hex\0";
+                if dlen + suffix.len() < path.len() {
+                    for j in 0..dlen {
+                        path[j] = dir[j];
+                    }
+                    for j in 0..suffix.len() {
+                        path[dlen + j] = suffix[j];
+                    }
+                    loaded = load_unifont(path.as_ptr() as *const c_char);
+                }
+                if !loaded {
+                    let rel = b"fonts/unifont.hex\0";
+                    loaded = load_unifont(rel.as_ptr() as *const c_char);
+                }
+            }
+        }
+    }
+    if !loaded {
+        write_fd(
+            2,
+            b"st: Chinese font not found; put unifont.hex in fonts/ beside st or set ST_FONT.\n",
+        );
+    }
+
+    if !selftest_path.is_null() {
+        let ok = selftest(selftest_path);
+        return if ok { 0 } else { 1 };
+    }
+
+    if !open_input() {
+        /* No keyboard device; still allow -o/selftest style diagnostics. */
+    }
+
+    if !tty_new() {
+        write_fd(2, b"st: openpty failed\n");
+        cleanup();
+        return 1;
+    }
+
+    unsafe {
+        if !io_opt.is_null() {
+            let b = cstr_bytes_slice(io_opt);
+            if b == b"-" {
+                st().iofd = 1;
+            } else {
+                st().iofd = libc::open(io_opt, libc::O_WRONLY | libc::O_CREAT, 0o666);
+            }
+        }
+    }
+
+    if !unsafe { fb_init() } {
+        write_fd(2, b"st: framebuffer unavailable\n");
+        cleanup();
+        return 1;
+    }
+    unsafe {
+        fb_fill_black();
+    }
+    console_graphics(true);
+    treset();
+    /* Start with a clean full frame. */
+    unsafe {
+        mark_all();
+        render_all();
+    }
+
+    unsafe {
+        libc::signal(libc::SIGCHLD, on_sigchld as usize as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_quit as usize as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_quit as usize as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, on_quit as usize as libc::sighandler_t);
+    }
+
+    let mut readbuf = [0u8; 4096];
+    loop {
+        unsafe {
+            if QUIT || CHILD_GONE {
+                break;
+            }
+        }
+        let mut pfds = [
+            libc::pollfd {
+                fd: unsafe { st().cmdfd },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: unsafe { st().input_fd },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) };
+        if n < 0 {
+            continue;
+        }
+        let mut need_render = false;
+        if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let r = unsafe {
+                libc::read(
+                    st().cmdfd,
+                    readbuf.as_mut_ptr() as *mut c_void,
+                    readbuf.len(),
+                )
+            };
+            if r > 0 {
+                let data = &readbuf[..r as usize];
+                unsafe {
+                    let iofd = st().iofd;
+                    if iofd >= 0 {
+                        write_fd(iofd, data);
+                    }
+                }
+                feed_bytes(data);
+                need_render = true;
+            } else {
+                unsafe {
+                    CHILD_GONE = true;
+                }
+            }
+        }
+        if pfds[1].revents & libc::POLLIN != 0 {
+            loop {
+                let mut ev = InputEvent {
+                    sec: 0,
+                    usec: 0,
+                    typ: 0,
+                    code: 0,
+                    value: 0,
+                };
+                let r = unsafe {
+                    libc::read(
+                        st().input_fd,
+                        &mut ev as *mut InputEvent as *mut c_void,
+                        core::mem::size_of::<InputEvent>(),
+                    )
+                };
+                if r as usize != core::mem::size_of::<InputEvent>() {
+                    break;
+                }
+                if ev.typ == EV_KEY {
+                    handle_key_event(ev.code, ev.value);
+                }
+            }
+        }
+        if need_render {
+            unsafe {
+                render_all();
+            }
+        }
+    }
+
+    cleanup();
+    /* Wait briefly for child? not needed; shell exit kills pty. */
+    0
+}

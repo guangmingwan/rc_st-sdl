@@ -148,4 +148,16 @@ uninstall:
 	@echo removing manual page from ${DESTDIR}${MANPREFIX}/man1
 	@rm -f ${DESTDIR}${MANPREFIX}/man1/st.1
 
+# Rust no_std rewrite of the WQX D2 terminal (branch wqx-d2-rust).
+# Uses rustup nightly (rust-src, build-std=core) and the musl cross toolchain
+# configured in rust/.cargo/config.toml.
+st-rust:
+	cd rust && cargo +nightly build --release --target mipsel-unknown-linux-musl
+	cp rust/target/mipsel-unknown-linux-musl/release/st-rust st-rust
+
+st-rust-host:
+	cd rust && cargo +nightly build --release --target x86_64-unknown-linux-gnu
+	cp rust/target/x86_64-unknown-linux-gnu/release/st-rust st-rust-host
+
 .PHONY: all options clean dist install uninstall font test test-target package-d8 ipk-d8 package-d2
+.PHONY: st-rust st-rust-host
