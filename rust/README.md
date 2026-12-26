@@ -26,11 +26,20 @@ Implemented so far:
   100x30, HOME/SHELL/LOGNAME/PS1 like the C version), `-e command`, `-o file`
 - D2 Keyboard evdev input (US layout, Shift/Ctrl/Alt, Caps, arrows in normal/
   application mode, Home/End/PgUp/PgDn/Ins/Del/F1-F12, Alt+<key> ESC prefix)
-- `--selftest BMP` renders a scripted screen to a 24-bit BMP; host and
-  device output are byte-identical.
+- Pinyin IME: links the soft-float libgooglepinyin C++ engine from the C
+  build (`.build/d2/libpinyin.a`, 0 FPU/R2 instructions) via `build.rs`;
+  Shift tap / Ctrl+Space toggle, Ctrl+. punctuation, candidate window
+  (5/page, arrows/Tab/1-5/Space/-=), preedit caret, Enter commits raw
+  pinyin, Esc cancels, Ctrl+C/[ disables; needs musl `__assert` shim and a
+  soft-float `log()` (musl-cross libm is hard-float)
+- Startup help page (F1 toggles, any key closes), same text/colors as C
+- `--selftest BMP`, `--selftest-help BMP`, `--selftest-ime BMP` render
+  scripted screens to 24-bit BMP; host and device output are byte-identical
+- `--pinyin-test` opens the dictionary and prints candidates for "nihao"
+  (device: total=62, 0 你好 1 你 2 拟 3 尼 4 呢)
 
 Not ported yet:
 
-- Pinyin IME (Google Pinyin engine + candidate window), startup help page
-- Mouse/touch selection & clipboard, font switching, on-screen keyboard
+- Mouse/touch selection & clipboard, font switching (unifont/console/
+  embedded), on-screen keyboard
 - libst-preload.so handoff message queue

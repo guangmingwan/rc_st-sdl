@@ -333,6 +333,31 @@ struct State {
     iofd: c_int,
     child: i32,
 
+    /* IME / help overlay */
+    ime_ok: bool,
+    ime_enabled: bool,
+    ime_error: bool,
+    ime_punct: bool,
+    ime_quote: bool,
+    ime_squote: bool,
+    ime_input: [u8; 40],
+    ime_len: usize,
+    ime_caret: usize,
+    ime_total: usize,
+    ime_page: i32,
+    ime_selected: i32,
+    ime_visible: i32,
+    ime_preedit: [u8; 160],
+    ime_cands: [[u8; 160]; 5],
+    show_help: bool,
+    phys_shifts: u8,
+    phys_shift_used: bool,
+    ov_valid: bool,
+    ov_x: i32,
+    ov_y: i32,
+    ov_w: i32,
+    ov_h: i32,
+
     /* modifiers */
     shift_l: bool,
     shift_r: bool,
@@ -373,6 +398,8 @@ impl State {
         s.input_fd = -1;
         s.iofd = -1;
         s.last_cur_valid = false;
+        s.ime_punct = true;
+        s.show_help = true;
         s
     }
 }
@@ -1835,6 +1862,869 @@ fn control_char(c: u8) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Pinyin IME (Google Pinyin C++ engine via FFI) + help page           */
+/* ------------------------------------------------------------------ */
+
+const INPUT_MAX: usize = 39;
+const PAGE_SIZE: i32 = 5;
+const TEXT_MAX: usize = 160;
+
+extern "C" {
+    fn pinyin_open(dictionary: *const c_char, user_dictionary: *const c_char) -> c_int;
+    fn pinyin_close();
+    fn pinyin_reset();
+    fn pinyin_search(text: *const c_char, length: usize) -> usize;
+    fn pinyin_choose(index: usize) -> usize;
+    fn pinyin_cancel_choice() -> usize;
+    fn pinyin_fixed() -> usize;
+    fn pinyin_fixed_bytes() -> usize;
+    fn pinyin_syllables() -> usize;
+    fn pinyin_decoded() -> usize;
+    fn pinyin_candidate(index: usize, utf8: *mut c_char, capacity: usize) -> c_int;
+    fn pinyin_preedit(input: *const c_char, utf8: *mut c_char, capacity: usize);
+}
+
+fn rgb(r: u32, g: u32, b: u32) -> u16 {
+    rgb565(r, g, b)
+}
+
+fn ime_refresh() {
+    unsafe {
+        let s = st();
+        let mut first = s.ime_page * PAGE_SIZE;
+        if first >= s.ime_total as i32 {
+            s.ime_page = 0;
+        }
+        first = s.ime_page * PAGE_SIZE;
+        let mut vis = 0;
+        for i in 0..5usize {
+            s.ime_cands[i] = [0u8; TEXT_MAX];
+            if first + i as i32 >= 0
+                && ((first + i as i32) as usize) < s.ime_total
+                && pinyin_candidate(
+                    (first + i as i32) as usize,
+                    s.ime_cands[i].as_mut_ptr() as *mut c_char,
+                    TEXT_MAX,
+                ) != 0
+            {
+                vis += 1;
+            }
+        }
+        s.ime_visible = vis;
+        if s.ime_selected >= s.ime_visible {
+            s.ime_selected = 0;
+        }
+        s.ime_preedit = [0u8; 160];
+        pinyin_preedit(
+            s.ime_input.as_ptr() as *const c_char,
+            s.ime_preedit.as_mut_ptr() as *mut c_char,
+            TEXT_MAX,
+        );
+    }
+}
+
+fn ime_clear() {
+    unsafe {
+        let s = st();
+        s.ime_input = [0u8; 40];
+        s.ime_preedit = [0u8; 160];
+        s.ime_len = 0;
+        s.ime_caret = 0;
+        s.ime_total = 0;
+        s.ime_page = 0;
+        s.ime_selected = 0;
+        s.ime_visible = 0;
+        pinyin_reset();
+    }
+}
+
+fn ime_toggle() {
+    unsafe {
+        let s = st();
+        if !s.ime_ok {
+            s.ime_error = true;
+            return;
+        }
+        ime_clear();
+        s.ime_enabled = !s.ime_enabled;
+        s.ime_error = false;
+    }
+}
+
+fn ime_disable() {
+    ime_clear();
+    unsafe {
+        let s = st();
+        s.ime_enabled = false;
+        s.ime_error = false;
+    }
+}
+
+fn ime_search() {
+    unsafe {
+        let s = st();
+        s.ime_total = pinyin_search(
+            s.ime_input.as_ptr() as *const c_char,
+            s.ime_len,
+        );
+        s.ime_page = 0;
+        s.ime_selected = 0;
+        ime_refresh();
+    }
+}
+
+/* Returns true if a candidate/sentence was committed. */
+fn ime_choose(slot: i32) -> bool {
+    unsafe {
+        let s = st();
+        if slot < 0 || slot >= s.ime_visible || pinyin_decoded() != s.ime_len {
+            return false;
+        }
+        s.ime_total = pinyin_choose((s.ime_page * PAGE_SIZE + slot) as usize);
+        s.ime_page = 0;
+        s.ime_selected = 0;
+        if pinyin_fixed() == pinyin_syllables() && s.ime_total != 0 {
+            let mut out = [0u8; TEXT_MAX];
+            if pinyin_candidate(0, out.as_mut_ptr() as *mut c_char, TEXT_MAX) != 0 {
+                let n = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+                ttywrite(&out[..n]);
+                ime_clear();
+                return true;
+            }
+        }
+        ime_refresh();
+        false
+    }
+}
+
+fn ime_page_move(dir: i32) {
+    unsafe {
+        let s = st();
+        if dir > 0 && ((s.ime_page + 1) as usize) * (PAGE_SIZE as usize) < s.ime_total {
+            s.ime_page += 1;
+        }
+        if dir < 0 && s.ime_page > 0 {
+            s.ime_page -= 1;
+        }
+        s.ime_selected = 0;
+        ime_refresh();
+    }
+}
+
+fn ime_punctuation(u: u8) -> Option<&'static [u8]> {
+    unsafe {
+        let s = st();
+        if !s.ime_punct {
+            return None;
+        }
+        match u {
+            b',' => Some("，".as_bytes()),
+            b'.' => Some("。".as_bytes()),
+            b'?' => Some("？".as_bytes()),
+            b'!' => Some("！".as_bytes()),
+            b':' => Some("：".as_bytes()),
+            b';' => Some("；".as_bytes()),
+            b'(' => Some("（".as_bytes()),
+            b')' => Some("）".as_bytes()),
+            b'"' => {
+                s.ime_quote = !s.ime_quote;
+                if s.ime_quote {
+                    Some("“".as_bytes())
+                } else {
+                    Some("”".as_bytes())
+                }
+            }
+            b'\'' => {
+                s.ime_squote = !s.ime_squote;
+                if s.ime_squote {
+                    Some("‘".as_bytes())
+                } else {
+                    Some("’".as_bytes())
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+fn ime_printable(code: u16, shift: bool) -> u8 {
+    key_char(code, shift)
+}
+
+/* Port of ime_handle_key(): returns true when the key was consumed. */
+fn ime_handle_key(code: u16, shift: bool, ctrl: bool, alt: bool) -> bool {
+    unsafe {
+        let s = st();
+        s.ime_error = false;
+        if code == KEY_SPACE && ctrl && !alt {
+            ime_toggle();
+            return true;
+        }
+        if !s.ime_enabled {
+            return false;
+        }
+        if code == KEY_DOT && ctrl {
+            s.ime_punct = !s.ime_punct;
+            return true;
+        }
+        if ctrl || alt {
+            ime_clear();
+            if ctrl && (code == KEY_LEFTBRACE || code == KEY_C) {
+                s.ime_enabled = false;
+            }
+            return false;
+        }
+        if code == KEY_ESC {
+            if s.ime_len != 0 {
+                ime_clear();
+                return true;
+            }
+            ime_disable();
+            return false;
+        }
+        let mut u = ime_printable(code, shift);
+        if u == 0 && code >= KEY_A && code <= KEY_Z {
+            u = b'a' + (code - KEY_A) as u8;
+            if shift {
+                u = u - 32;
+            }
+        }
+        if (u >= b'a' && u <= b'z') || (u == b'\'' && s.ime_len != 0) {
+            if s.ime_len == INPUT_MAX {
+                return true;
+            }
+            let fixed_bytes = pinyin_fixed_bytes();
+            let caret = s.ime_caret;
+            if caret < fixed_bytes {
+                pinyin_reset();
+            }
+            let len = s.ime_len;
+            let mut i = len;
+            while i > caret {
+                s.ime_input[i + 1] = s.ime_input[i];
+                i -= 1;
+            }
+            s.ime_input[caret] = u;
+            s.ime_input[len + 1] = 0;
+            s.ime_caret += 1;
+            s.ime_len += 1;
+            ime_search();
+            return true;
+        }
+        if s.ime_len != 0 {
+            match code {
+                KEY_BACKSPACE => {
+                    if s.ime_caret == 0 {
+                        return true;
+                    }
+                    if s.ime_caret <= pinyin_fixed_bytes() {
+                        s.ime_total = pinyin_cancel_choice();
+                        ime_refresh();
+                        return true;
+                    }
+                    let caret = s.ime_caret;
+                    let len = s.ime_len;
+                    let mut i = caret - 1;
+                    while i < len {
+                        s.ime_input[i] = s.ime_input[i + 1];
+                        i += 1;
+                    }
+                    s.ime_caret -= 1;
+                    s.ime_len -= 1;
+                    ime_search();
+                    return true;
+                }
+                KEY_DELETE => {
+                    if s.ime_caret < s.ime_len {
+                        if s.ime_caret < pinyin_fixed_bytes() {
+                            pinyin_reset();
+                        }
+                        let caret = s.ime_caret;
+                        let len = s.ime_len;
+                        let mut i = caret;
+                        while i < len {
+                            s.ime_input[i] = s.ime_input[i + 1];
+                            i += 1;
+                        }
+                        s.ime_len -= 1;
+                        ime_search();
+                    }
+                    return true;
+                }
+                KEY_LEFT => {
+                    if s.ime_caret > 0 {
+                        s.ime_caret -= 1;
+                    }
+                    if s.ime_caret < pinyin_fixed_bytes() {
+                        pinyin_reset();
+                        ime_search();
+                    }
+                    return true;
+                }
+                KEY_RIGHT => {
+                    if s.ime_caret < s.ime_len {
+                        s.ime_caret += 1;
+                    }
+                    return true;
+                }
+                KEY_HOME => {
+                    s.ime_caret = 0;
+                    pinyin_reset();
+                    ime_search();
+                    return true;
+                }
+                KEY_END => {
+                    s.ime_caret = s.ime_len;
+                    return true;
+                }
+                KEY_UP => {
+                    if s.ime_selected > 0 {
+                        s.ime_selected -= 1;
+                    } else {
+                        ime_page_move(-1);
+                    }
+                    return true;
+                }
+                KEY_DOWN => {
+                    if s.ime_selected + 1 < s.ime_visible {
+                        s.ime_selected += 1;
+                    } else {
+                        ime_page_move(1);
+                    }
+                    return true;
+                }
+                KEY_TAB => {
+                    if s.ime_visible != 0 {
+                        let step = if shift { s.ime_visible - 1 } else { 1 };
+                        s.ime_selected = (s.ime_selected + step) % s.ime_visible;
+                    }
+                    return true;
+                }
+                KEY_PAGEUP | KEY_MINUS => {
+                    ime_page_move(-1);
+                    return true;
+                }
+                KEY_PAGEDOWN | KEY_EQUAL => {
+                    ime_page_move(1);
+                    return true;
+                }
+                KEY_SPACE => {
+                    ime_choose(s.ime_selected);
+                    return true;
+                }
+                KEY_ENTER | KEY_KPENTER => {
+                    let len = s.ime_len;
+                    let mut out = [0u8; 40];
+                    for i in 0..len {
+                        out[i] = s.ime_input[i];
+                    }
+                    ttywrite(&out[..len]);
+                    ime_clear();
+                    return true;
+                }
+                _ => {}
+            }
+            if u >= b'1' && u <= b'5' {
+                ime_choose((u - b'1') as i32);
+                return true;
+            }
+            if u >= b'0' && u <= b'9' {
+                return true;
+            }
+            if u >= 0x20 && u < 0x7f {
+                if !ime_choose(0) {
+                    return true;
+                }
+            } else {
+                ime_clear();
+                return false;
+            }
+        }
+        if let Some(full) = ime_punctuation(u) {
+            ttywrite(full);
+            return true;
+        }
+        false
+    }
+}
+
+/* ---- canvas helpers for overlays (unifont text drawing) ---- */
+
+unsafe fn canvas_fill(x: i32, y: i32, w: i32, h: i32, color: u16) {
+    let canvas = ptr::addr_of_mut!(CANVAS) as *mut u16;
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(FB_W as i32);
+    let y1 = (y + h).min(FB_H as i32);
+    let mut yy = y0;
+    while yy < y1 {
+        let row = canvas.add((yy as usize) * FB_W);
+        let mut xx = x0;
+        while xx < x1 {
+            *row.add(xx as usize) = color;
+            xx += 1;
+        }
+        yy += 1;
+    }
+}
+
+unsafe fn canvas_text(text: &[u8], orig_x: i32, orig_y: i32, color: u16) {
+    let mut x = orig_x;
+    let mut y = orig_y;
+    let mut i = 0usize;
+    while i < text.len() {
+        let (u, n) = decode_utf8(&text[i..]);
+        i += n;
+        if u == b'\n' as u32 {
+            x = orig_x;
+            y += CELL_H as i32;
+            continue;
+        }
+        if u == b'\r' as u32 {
+            continue;
+        }
+        let w = (unicode_width(u) * CELL_W) as i32;
+        let (bmp, sw) = font_glyph(u);
+        let canvas = ptr::addr_of_mut!(CANVAS) as *mut u16;
+        if !bmp.is_null() && sw != 0 {
+            let rows = sw / 8;
+            for gy in 0..CELL_H as i32 {
+                let py = y + gy;
+                if py < 0 || py >= FB_H as i32 {
+                    continue;
+                }
+                let row = canvas.add((py as usize) * FB_W);
+                for gx in 0..w {
+                    let px = x + gx;
+                    if px < 0 || px >= FB_W as i32 {
+                        continue;
+                    }
+                    let sx = (gx as usize) * sw / (w as usize);
+                    let byte = *bmp.add((gy as usize) * rows + sx / 8);
+                    if byte & (0x80 >> (sx % 8)) != 0 {
+                        *row.add(px as usize) = color;
+                    }
+                }
+            }
+        } else {
+            /* missing glyph box */
+            for gy in 0..CELL_H as i32 {
+                let py = y + gy;
+                if py < 0 || py >= FB_H as i32 {
+                    continue;
+                }
+                let row = canvas.add((py as usize) * FB_W);
+                for gx in 0..w {
+                    let px = x + gx;
+                    if px < 0 || px >= FB_W as i32 {
+                        continue;
+                    }
+                    let ink = gx > 0
+                        && gx < w - 1
+                        && gy > 0
+                        && gy < CELL_H as i32 - 1
+                        && (gx == 1 || gx == w - 2 || gy == 1 || gy == CELL_H as i32 - 2);
+                    if ink {
+                        *row.add(px as usize) = color;
+                    }
+                }
+            }
+        }
+        x += w;
+    }
+}
+
+fn text_width(text: &[u8]) -> i32 {
+    let mut w = 0i32;
+    let mut i = 0usize;
+    while i < text.len() {
+        let (u, n) = decode_utf8(&text[i..]);
+        i += n;
+        if u == b'\n' as u32 || u == b'\r' as u32 {
+            continue;
+        }
+        w += (unicode_width(u) * CELL_W) as i32;
+    }
+    w
+}
+
+fn cstr_slice(buf: &[u8]) -> &[u8] {
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    &buf[..n]
+}
+
+/* Truncate UTF-8 text to max_w pixels, appending "…" like ime.c fit(). */
+fn fit_text(src: &[u8], max_w: i32, out: &mut [u8]) -> usize {
+    let mut len = src.len();
+    if len >= out.len() {
+        len = out.len() - 1;
+        while len > 0 && (src[len] & 0xc0) == 0x80 {
+            len -= 1;
+        }
+    }
+    out[..len].copy_from_slice(&src[..len]);
+    out[len] = 0;
+    if text_width(&out[..len]) <= max_w {
+        return len;
+    }
+    while len > 0 {
+        len -= 1;
+        while len > 0 && (out[len] & 0xc0) == 0x80 {
+            len -= 1;
+        }
+        out[len] = 0;
+        if text_width(&out[..len]) + 8 <= max_w {
+            break;
+        }
+    }
+    let ell = "…".as_bytes();
+    if len + ell.len() < out.len() {
+        out[len..len + ell.len()].copy_from_slice(ell);
+        len += ell.len();
+        out[len] = 0;
+        len
+    } else {
+        len
+    }
+}
+
+fn fmt_int(buf: &mut [u8], l: usize, mut v: u64) -> usize {
+    let mut tmp = [0u8; 24];
+    let mut n = 0usize;
+    loop {
+        tmp[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut l = l;
+    while n > 0 {
+        n -= 1;
+        if l < buf.len() {
+            buf[l] = tmp[n];
+            l += 1;
+        }
+    }
+    l
+}
+
+/* Compute the IME panel geometry (and whether it is visible). */
+fn ime_panel_rect() -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let s = st();
+        if !s.ime_enabled && !s.ime_error {
+            return None;
+        }
+        let max_w = FB_W as i32 - 8;
+        let cur_x = s.cx.max(0) * CELL_W as i32;
+        let cur_y = s.cy.max(0) * CELL_H as i32;
+        if s.ime_len == 0 || s.ime_error {
+            let label: &[u8] = if s.ime_error {
+                b"Pinyin dictionary unavailable"
+            } else {
+                "拼音   Shift 中/英".as_bytes()
+            };
+            let mut pw = 40 + text_width(label);
+            if pw > max_w {
+                pw = max_w;
+            }
+            let ph = 28;
+            let mut x = cur_x;
+            if x + pw > FB_W as i32 - 4 {
+                x = FB_W as i32 - pw - 4;
+            }
+            if x < 4 {
+                x = 4;
+            }
+            let mut y = cur_y + CELL_H as i32 + 2;
+            if y + ph > FB_H as i32 - 4 {
+                y = cur_y - ph - 2;
+            }
+            if y < 4 {
+                y = 4;
+            }
+            return Some((x, y, pw, ph));
+        }
+        /* composing: compute candidate row layout */
+        let mut entries = [[0u8; TEXT_MAX]; 5];
+        let mut widths = [0i32; 5];
+        let mut sum = 0i32;
+        for i in 0..s.ime_visible as usize {
+            let mut cand = [0u8; TEXT_MAX];
+            fit_text(cstr_slice(&s.ime_cands[i]), max_w / 2 - 40, &mut cand);
+            let clen = cstr_slice(&cand).len();
+            entries[i][0] = b'1' + i as u8;
+            entries[i][1] = b' ';
+            let cp = clen.min(TEXT_MAX - 3);
+            entries[i][2..2 + cp].copy_from_slice(&cand[..cp]);
+            entries[i][2 + cp] = 0;
+            widths[i] = text_width(cstr_slice(&entries[i])) + 16;
+            sum += widths[i];
+        }
+        let mut pw = sum + 12;
+        let preedit_w = 44 + text_width(cstr_slice(&s.ime_preedit));
+        if pw < preedit_w {
+            pw = preedit_w;
+        }
+        if pw < 288 {
+            pw = 288;
+        }
+        if pw > max_w {
+            pw = max_w;
+        }
+        let mut cx = 6i32;
+        let mut cy = 30i32;
+        for i in 0..s.ime_visible as usize {
+            if cx + widths[i] > pw - 6 && cx > 6 {
+                cx = 6;
+                cy += 24;
+            }
+            cx += widths[i];
+        }
+        let ph = cy + 48;
+        let mut x = cur_x;
+        if x + pw > FB_W as i32 - 4 {
+            x = FB_W as i32 - pw - 4;
+        }
+        if x < 4 {
+            x = 4;
+        }
+        let mut y = cur_y + CELL_H as i32 + 2;
+        if y + ph > FB_H as i32 - 4 {
+            y = cur_y - ph - 2;
+        }
+        if y < 4 {
+            y = 4;
+        }
+        Some((x, y, pw + 2, ph + 2))
+    }
+}
+
+unsafe fn box_fill(x: i32, y: i32, w: i32, h: i32, color: u16) {
+    canvas_fill(x, y, w, h, color);
+}
+
+unsafe fn draw_ime_overlay() {
+    let s = st();
+    if !s.ime_enabled && !s.ime_error {
+        return;
+    }
+    let white = rgb(255, 255, 255);
+    let black = rgb(36, 40, 46);
+    let blue = rgb(53, 115, 209);
+    let gray = rgb(205, 210, 218);
+    let muted = rgb(105, 113, 125);
+    let max_w = FB_W as i32 - 8;
+    let cur_x = s.cx.max(0) * CELL_W as i32;
+    let cur_y = s.cy.max(0) * CELL_H as i32;
+
+    if s.ime_len == 0 || s.ime_error {
+        let label: &[u8] = if s.ime_error {
+            b"Pinyin dictionary unavailable"
+        } else {
+            "拼音   Shift 中/英".as_bytes()
+        };
+        let mut pw = 40 + text_width(label);
+        if pw > max_w {
+            pw = max_w;
+        }
+        let ph = 28;
+        let mut x = cur_x;
+        if x + pw > FB_W as i32 - 4 {
+            x = FB_W as i32 - pw - 4;
+        }
+        if x < 4 {
+            x = 4;
+        }
+        let mut y = cur_y + CELL_H as i32 + 2;
+        if y + ph > FB_H as i32 - 4 {
+            y = cur_y - ph - 2;
+        }
+        if y < 4 {
+            y = 4;
+        }
+        box_fill(x, y, pw, ph, gray);
+        box_fill(x + 1, y + 1, pw - 2, ph - 2, white);
+        box_fill(x + 4, y + 4, 24, 20, blue);
+        canvas_text("中".as_bytes(), x + 8, y + 6, white);
+        let mut shown = [0u8; TEXT_MAX];
+        fit_text(label, pw - 38, &mut shown);
+        canvas_text(cstr_slice(&shown), x + 34, y + 6, black);
+        return;
+    }
+
+    let mut entries = [[0u8; TEXT_MAX]; 5];
+    let mut widths = [0i32; 5];
+    let mut col = [0i32; 5];
+    let mut row = [0i32; 5];
+    let mut sum = 0i32;
+    for i in 0..s.ime_visible as usize {
+        let mut cand = [0u8; TEXT_MAX];
+        fit_text(cstr_slice(&s.ime_cands[i]), max_w / 2 - 40, &mut cand);
+        let clen = cstr_slice(&cand).len();
+        entries[i][0] = b'1' + i as u8;
+        entries[i][1] = b' ';
+        let cp = clen.min(TEXT_MAX - 3);
+        entries[i][2..2 + cp].copy_from_slice(&cand[..cp]);
+        entries[i][2 + cp] = 0;
+        widths[i] = text_width(cstr_slice(&entries[i])) + 16;
+        sum += widths[i];
+    }
+    let mut pw = sum + 12;
+    let preedit_w = 44 + text_width(cstr_slice(&s.ime_preedit));
+    if pw < preedit_w {
+        pw = preedit_w;
+    }
+    if pw < 288 {
+        pw = 288;
+    }
+    if pw > max_w {
+        pw = max_w;
+    }
+    let mut cx = 6i32;
+    let mut cy = 30i32;
+    for i in 0..s.ime_visible as usize {
+        if cx + widths[i] > pw - 6 && cx > 6 {
+            cx = 6;
+            cy += 24;
+        }
+        col[i] = cx;
+        row[i] = cy;
+        cx += widths[i];
+    }
+    let ph = cy + 48;
+    let mut x = cur_x;
+    if x + pw > FB_W as i32 - 4 {
+        x = FB_W as i32 - pw - 4;
+    }
+    if x < 4 {
+        x = 4;
+    }
+    let mut y = cur_y + CELL_H as i32 + 2;
+    if y + ph > FB_H as i32 - 4 {
+        y = cur_y - ph - 2;
+    }
+    if y < 4 {
+        y = 4;
+    }
+
+    box_fill(x + 2, y + 2, pw, ph, gray);
+    box_fill(x, y, pw, ph, gray);
+    box_fill(x + 1, y + 1, pw - 2, ph - 2, white);
+    box_fill(x + 4, y + 4, 24, 20, blue);
+    canvas_text("中".as_bytes(), x + 8, y + 6, white);
+    let mut shown = [0u8; TEXT_MAX];
+    fit_text(cstr_slice(&s.ime_preedit), pw - 44, &mut shown);
+    canvas_text(cstr_slice(&shown), x + 34, y + 6, black);
+    let caret = (pinyin_fixed() as i32) * 16
+        + (s.ime_caret as i32 - pinyin_fixed_bytes() as i32) * 8;
+    if caret >= 0 && caret <= pw - 44 {
+        box_fill(x + 34 + caret, y + 5, 1, 17, blue);
+    }
+    box_fill(x + 6, y + 27, pw - 12, 1, gray);
+    if s.ime_visible == 0 {
+        canvas_text("请检查拼音；Enter 输入原文".as_bytes(), x + 12, y + 34, muted);
+    }
+    for i in 0..s.ime_visible as usize {
+        if i as i32 == s.ime_selected {
+            box_fill(x + col[i], y + row[i], widths[i] - 3, 22, blue);
+        }
+        canvas_text(
+            cstr_slice(&entries[i]),
+            x + col[i] + 6,
+            y + row[i] + 3,
+            if i as i32 == s.ime_selected { white } else { black },
+        );
+    }
+    box_fill(x + 6, y + ph - 23, pw - 12, 1, gray);
+    let mut footer = [0u8; 100];
+    let mut l = 0usize;
+    l = fmt_int(&mut footer, l, (s.ime_page + 1) as u64);
+    footer[l] = b'/';
+    l += 1;
+    let pages = if s.ime_total != 0 {
+        (s.ime_total + PAGE_SIZE as usize - 1) / PAGE_SIZE as usize
+    } else {
+        1
+    };
+    l = fmt_int(&mut footer, l, pages as u64);
+    let tail = if s.ime_punct {
+        "  空格选词  -/=翻页  。，"
+    } else {
+        "  空格选词  -/=翻页  .,"
+    };
+    let tb = tail.as_bytes();
+    for &c in tb {
+        if l < footer.len() {
+            footer[l] = c;
+            l += 1;
+        }
+    }
+    fit_text(&footer[..l], pw - 16, &mut shown);
+    canvas_text(cstr_slice(&shown), x + 8, y + ph - 19, muted);
+}
+
+const HELP_TEXT: &str = "How to use (physical keyboard):\n SHIFT tap / Ctrl+Space: Chinese/English\n SHIFT+key: uppercase/symbol   F1: this help\n F or Ctrl+Alt+F: switch font   ESC: to program\nPinyin: a-z; \' or v separates syllables\n SPACE/1-5: choose   -/=: page   ESC: cancel\n\nCheatsheet:\n TAB: complete path   UP/DOWN: history\n pwd | ls -l | cd <d> | cp/mv <f> <d> | rm [-rf] <f>\n top | more <f> | file <f> | grep <pat> <f>\n opkg install/remove <pkg>\n";
+
+unsafe fn draw_help_overlay() {
+    let bg = rgb(64, 64, 64);
+    let title_c = rgb(255, 255, 128);
+    let text_c = rgb(128, 255, 128);
+    canvas_fill(0, 0, FB_W as i32, FB_H as i32, bg);
+    canvas_text(
+        b"SDL Terminal by Benob, based on st-sdl",
+        42,
+        10,
+        title_c,
+    );
+    canvas_text(HELP_TEXT.as_bytes(), 8, 28, text_c);
+}
+
+/* Soft-float libm log() for the prebuilt soft-float pinyin engine
+ * (musl-cross libm.a is hard-float and would SIGILL on the JZ4750). */
+#[no_mangle]
+pub extern "C" fn log(x: f64) -> f64 {
+    if x <= 0.0 {
+        return f64::from_bits(0x7ff8_0000_0000_0000); /* NaN */
+    }
+    let bits = x.to_bits();
+    let mut exp = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let mut mant = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    if mant > 1.4142135623730951 {
+        mant *= 0.5;
+        exp += 1;
+    }
+    let y = (mant - 1.0) / (mant + 1.0);
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = y;
+    let mut k = 3i32;
+    while k < 40 {
+        term *= y2;
+        sum += term / (k as f64);
+        k += 2;
+    }
+    2.0 * sum + (exp as f64) * 0.6931471805599453
+}
+
+/* uClibc-style assert() helper referenced by the prebuilt soft-float
+ * libgooglepinyin archive (musl only provides __assert_fail). */
+#[no_mangle]
+pub extern "C" fn __assert(
+    _assertion: *const c_char,
+    _file: *const c_char,
+    _line: c_uint,
+    _func: *const c_char,
+) -> ! {
+    unsafe {
+        write_fd(2, b"assertion failed\n");
+        libc::abort();
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Rendering                                                           */
 /* ------------------------------------------------------------------ */
 
@@ -1949,10 +2839,65 @@ unsafe fn render_cell(x: usize, y: usize, cursor: bool) {
     }
 }
 
+unsafe fn restore_rect_cells(x: i32, y: i32, w: i32, h: i32) {
+    let cx0 = (x.max(0) / CELL_W as i32) as usize;
+    let cx1 = (((x + w).min(FB_W as i32) + CELL_W as i32 - 1) / CELL_W as i32)
+        .clamp(0, COLS as i32) as usize;
+    let cy0 = (y.max(0) / CELL_H as i32) as usize;
+    let cy1 = (((y + h).min(FB_H as i32) + CELL_H as i32 - 1) / CELL_H as i32)
+        .clamp(0, ROWS as i32) as usize;
+    for cy in cy0..cy1 {
+        for cx in cx0..cx1 {
+            mark(cx, cy);
+        }
+    }
+}
+
+unsafe fn flush_rect(x: i32, y: i32, w: i32, h: i32) {
+    let s = st();
+    if s.fb_mem.is_null() {
+        return;
+    }
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(FB_W as i32);
+    let y1 = (y + h).min(FB_H as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let canvas = ptr::addr_of!(CANVAS) as *const u16;
+    let mut py = y0;
+    while py < y1 {
+        let src = canvas.add((py as usize) * FB_W + x0 as usize);
+        let dst = s.fb_mem.add(
+            (s.fb_origin_y + py as usize) * s.fb_line + (s.fb_origin_x + x0 as usize) * 2,
+        ) as *mut u16;
+        ptr::copy_nonoverlapping(src, dst, (x1 - x0) as usize);
+        py += 1;
+    }
+}
+
 unsafe fn render_all() {
     let s = st();
     let canvas = ptr::addr_of_mut!(CANVAS) as *mut u16;
     let dirty = ptr::addr_of_mut!(DIRTY) as *mut [[bool; COLS]; ROWS];
+
+    /* Overlay (help page or IME candidate window) geometry for this frame. */
+    let new_ov: Option<(i32, i32, i32, i32)> = if s.show_help {
+        Some((0, 0, FB_W as i32, FB_H as i32))
+    } else {
+        ime_panel_rect()
+    };
+    if s.ov_valid {
+        let same = match new_ov {
+            Some(r) => r.0 == s.ov_x && r.1 == s.ov_y && r.2 == s.ov_w && r.3 == s.ov_h,
+            None => false,
+        };
+        if !same {
+            restore_rect_cells(s.ov_x, s.ov_y, s.ov_w, s.ov_h);
+        }
+    }
+    let mut any_dirty = false;
 
     let cur_vis = !s.cursor_hidden;
     let mut cur_x = s.cx;
@@ -1996,6 +2941,7 @@ unsafe fn render_all() {
         if !any {
             continue;
         }
+        any_dirty = true;
         for x in minx..=maxx {
             if !(*dirty)[y][x] {
                 continue;
@@ -2028,6 +2974,32 @@ unsafe fn render_all() {
     s.last_cur_valid = cur_vis;
     s.last_cur_x = cur_x;
     s.last_cur_y = cur_y;
+
+    let same_ov = s.ov_valid
+        && match new_ov {
+            Some(r) => r.0 == s.ov_x && r.1 == s.ov_y && r.2 == s.ov_w && r.3 == s.ov_h,
+            None => false,
+        };
+    match new_ov {
+        Some((ox, oy, ow, oh)) => {
+            if !same_ov || any_dirty {
+                if s.show_help {
+                    draw_help_overlay();
+                } else {
+                    draw_ime_overlay();
+                }
+                flush_rect(ox, oy, ow, oh);
+                s.ov_valid = true;
+                s.ov_x = ox;
+                s.ov_y = oy;
+                s.ov_w = ow;
+                s.ov_h = oh;
+            }
+        }
+        None => {
+            s.ov_valid = false;
+        }
+    }
 }
 
 unsafe fn flush_row(y: usize, minx: usize, maxx: usize) {
@@ -2238,63 +3210,9 @@ fn ctrl_code(c: u8) -> u8 {
     }
 }
 
-fn handle_key_event(code: u16, value: i32) {
+fn emit_key_normal(code: u16, shift: bool, ctrl: bool, alt: bool) {
     unsafe {
         let s = st();
-        if value == 0 {
-            match code {
-                KEY_LEFTSHIFT => s.shift_l = false,
-                KEY_RIGHTSHIFT => s.shift_r = false,
-                KEY_LEFTCTRL => s.ctrl_l = false,
-                KEY_RIGHTCTRL => s.ctrl_r = false,
-                KEY_LEFTALT => s.alt_l = false,
-                KEY_RIGHTALT => s.alt_r = false,
-                _ => {}
-            }
-            return;
-        }
-        match code {
-            KEY_LEFTSHIFT => {
-                s.shift_l = true;
-                return;
-            }
-            KEY_RIGHTSHIFT => {
-                s.shift_r = true;
-                return;
-            }
-            KEY_LEFTCTRL => {
-                s.ctrl_l = true;
-                return;
-            }
-            KEY_RIGHTCTRL => {
-                s.ctrl_r = true;
-                return;
-            }
-            KEY_LEFTALT => {
-                s.alt_l = true;
-                return;
-            }
-            KEY_RIGHTALT => {
-                s.alt_r = true;
-                return;
-            }
-            KEY_CAPSLOCK => {
-                if value == 1 {
-                    s.caps = !s.caps;
-                }
-                return;
-            }
-            KEY_NUMLOCK => {
-                if value == 1 {
-                    s.numlock = !s.numlock;
-                }
-                return;
-            }
-            _ => {}
-        }
-        let shift = s.shift_l || s.shift_r;
-        let ctrl = s.ctrl_l || s.ctrl_r;
-        let alt = s.alt_l || s.alt_r;
         let app = s.modes & MODE_APPKEYPAD != 0;
         let mut buf = [0u8; 32];
         let mut l = 0usize;
@@ -2348,7 +3266,10 @@ fn handle_key_event(code: u16, value: i32) {
                         buf[l] = c;
                         l += 1;
                     }
-                    buf[l] = b'1' + (1 + if shift { 1 } else { 0 } + if alt { 2 } else { 0 } + if ctrl { 4 } else { 0 });
+                    buf[l] = b'1'
+                        + (1 + if shift { 1 } else { 0 }
+                            + if alt { 2 } else { 0 }
+                            + if ctrl { 4 } else { 0 });
                     l += 1;
                     buf[l] = letter;
                     l += 1;
@@ -2452,6 +3373,99 @@ fn handle_key_event(code: u16, value: i32) {
         if l > 0 {
             ttywrite(&buf[..l]);
         }
+    }
+}
+
+fn handle_key_event(code: u16, value: i32) {
+    unsafe {
+        let s = st();
+        if code == KEY_F1 {
+            if value == 1 {
+                s.show_help = !s.show_help;
+            }
+            return;
+        }
+        if s.show_help {
+            if value == 0 {
+                s.show_help = false;
+            }
+            return;
+        }
+        if code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT {
+            let bit = if code == KEY_LEFTSHIFT { 1u8 } else { 2u8 };
+            if value != 0 {
+                if s.phys_shifts == 0 {
+                    s.phys_shift_used = s.ctrl_l || s.ctrl_r || s.alt_l || s.alt_r;
+                }
+                s.phys_shifts |= bit;
+            } else if (s.phys_shifts & bit) != 0 {
+                s.phys_shifts &= !bit;
+                if s.phys_shifts == 0 && !s.phys_shift_used {
+                    ime_toggle();
+                }
+            }
+            if code == KEY_LEFTSHIFT {
+                s.shift_l = value != 0;
+            } else {
+                s.shift_r = value != 0;
+            }
+            return;
+        }
+        if value != 0 && s.phys_shifts != 0 {
+            s.phys_shift_used = true;
+        }
+        if value == 0 {
+            match code {
+                KEY_LEFTCTRL => s.ctrl_l = false,
+                KEY_RIGHTCTRL => s.ctrl_r = false,
+                KEY_LEFTALT => s.alt_l = false,
+                KEY_RIGHTALT => s.alt_r = false,
+                _ => {}
+            }
+            return;
+        }
+        match code {
+            KEY_LEFTCTRL => {
+                s.ctrl_l = true;
+                return;
+            }
+            KEY_RIGHTCTRL => {
+                s.ctrl_r = true;
+                return;
+            }
+            KEY_LEFTALT => {
+                s.alt_l = true;
+                return;
+            }
+            KEY_RIGHTALT => {
+                s.alt_r = true;
+                return;
+            }
+            KEY_CAPSLOCK => {
+                if value == 1 {
+                    s.caps = !s.caps;
+                }
+                return;
+            }
+            KEY_NUMLOCK => {
+                if value == 1 {
+                    s.numlock = !s.numlock;
+                }
+                return;
+            }
+            _ => {}
+        }
+        let shift = s.shift_l || s.shift_r;
+        let ctrl = s.ctrl_l || s.ctrl_r;
+        let alt = s.alt_l || s.alt_r;
+        if code == KEY_F && ctrl && alt {
+            /* font switch shortcut (not ported) */
+            return;
+        }
+        if ime_handle_key(code, shift, ctrl, alt) {
+            return;
+        }
+        emit_key_normal(code, shift, ctrl, alt);
     }
 }
 
@@ -2667,6 +3681,9 @@ extern "C" fn on_quit(_sig: c_int) {
 }
 
 fn cleanup() {
+    unsafe {
+        pinyin_close();
+    }
     console_graphics(false);
     fb_close();
     let s = unsafe { st() };
@@ -2794,6 +3811,54 @@ tab:\tA\tB\tC\r\n\
     }
 }
 
+fn selftest_help(path: *const c_char) -> bool {
+    unsafe {
+        treset();
+        render_all();
+        let mut s = st();
+        s.show_help = true;
+        s.ov_valid = false;
+        render_all();
+        write_canvas_bmp(path)
+    }
+}
+
+fn selftest_ime(path: *const c_char) -> bool {
+    unsafe {
+        treset();
+        feed_bytes(b"\x1b[1;32muser@d2\x1b[0m:\x1b[1;34m~\x1b[0m$ vim \xe7\x89\x88\xe6\x9d\x83\xe5\xa3\xb0\xe6\x98\x8e.txt\r\n");
+        {
+            let s = st();
+            s.show_help = false;
+            s.ime_ok = true;
+            s.ime_enabled = true;
+            let inp = b"nihao";
+            for i in 0..inp.len() {
+                s.ime_input[i] = inp[i];
+            }
+            s.ime_len = 5;
+            s.ime_caret = 5;
+            s.ime_total = 12;
+            s.ime_page = 0;
+            s.ime_selected = 0;
+            s.ime_visible = 3;
+            let pre = "ni hao".as_bytes();
+            for i in 0..pre.len() {
+                s.ime_preedit[i] = pre[i];
+            }
+            let cands: [&[u8]; 3] = ["你好".as_bytes(), "拟好".as_bytes(), "倪浩".as_bytes()];
+            for i in 0..3 {
+                let c = cands[i];
+                for j in 0..c.len() {
+                    s.ime_cands[i][j] = c[j];
+                }
+            }
+        }
+        render_all();
+        write_canvas_bmp(path)
+    }
+}
+
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     unsafe {
@@ -2819,6 +3884,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
     let mut font_opt: *const c_char = ptr::null();
     let mut io_opt: *const c_char = ptr::null();
     let mut selftest_path: *const c_char = ptr::null();
+    let mut selftest_mode = 0u8;
+    let mut pinyin_test_mode = false;
     let mut i = 1i32;
     while i < argc {
         let a = unsafe { cstr_bytes_slice(*argv.offset(i as isize)) };
@@ -2840,6 +3907,17 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         } else if a == b"--selftest" && i + 1 < argc {
             i += 1;
             selftest_path = unsafe { *argv.offset(i as isize) };
+            selftest_mode = 0;
+        } else if a == b"--selftest-help" && i + 1 < argc {
+            i += 1;
+            selftest_path = unsafe { *argv.offset(i as isize) };
+            selftest_mode = 1;
+        } else if a == b"--selftest-ime" && i + 1 < argc {
+            i += 1;
+            selftest_path = unsafe { *argv.offset(i as isize) };
+            selftest_mode = 2;
+        } else if a == b"--pinyin-test" {
+            pinyin_test_mode = true;
         } else if a == b"-h" || a == b"--help" {
             usage();
         } else if a == b"-v" {
@@ -2893,8 +3971,92 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         );
     }
 
+    /* Pinyin dictionaries: ST_IME_DICT/ST_IME_USER or <exe dir>/ime-data/... */
+    unsafe {
+        let mut dir = [0u8; 512];
+        let dlen = resolve_exe_dir(&mut dir);
+        let mut dict_path = [0u8; 600];
+        let mut user_path = [0u8; 600];
+        let dict_env = libc::getenv(b"ST_IME_DICT\0".as_ptr() as *const c_char);
+        let user_env = libc::getenv(b"ST_IME_USER\0".as_ptr() as *const c_char);
+        let dict_ptr: *const c_char = if !dict_env.is_null() {
+            dict_env
+        } else {
+            let suffix = b"ime-data/dict_pinyin.dat\0";
+            let ok = dlen + suffix.len() < dict_path.len();
+            if ok {
+                for j in 0..dlen {
+                    dict_path[j] = dir[j];
+                }
+                for j in 0..suffix.len() {
+                    dict_path[dlen + j] = suffix[j];
+                }
+            }
+            dict_path.as_ptr() as *const c_char
+        };
+        let user_ptr: *const c_char = if !user_env.is_null() {
+            user_env
+        } else {
+            let suffix = b"ime-data/user.dat\0";
+            let ok = dlen + suffix.len() < user_path.len();
+            if ok {
+                for j in 0..dlen {
+                    user_path[j] = dir[j];
+                }
+                for j in 0..suffix.len() {
+                    user_path[dlen + j] = suffix[j];
+                }
+            }
+            user_path.as_ptr() as *const c_char
+        };
+        let ok = pinyin_open(dict_ptr, user_ptr) != 0;
+        st().ime_ok = ok;
+    }
+
+    if pinyin_test_mode {
+        unsafe {
+            let s = st();
+            if !s.ime_ok {
+                write_fd(1, b"pinyin: unavailable (dictionary open failed)\n");
+                return 1;
+            }
+            let inp = b"nihao\0";
+            let total = pinyin_search(inp.as_ptr() as *const c_char, 5);
+            let mut out = [0u8; 512];
+            let mut l = 0usize;
+            let pre = b"pinyin: total=";
+            out[l..l + pre.len()].copy_from_slice(pre);
+            l += pre.len();
+            l = fmt_int(&mut out, l, total as u64);
+            out[l] = b'\n';
+            l += 1;
+            let n = if total < 5 { total } else { 5 };
+            for i in 0..n {
+                let mut cand = [0u8; 160];
+                if pinyin_candidate(i, cand.as_mut_ptr() as *mut c_char, 160) != 0 {
+                    let cl = cstr_slice(&cand).len();
+                    out[l] = b'0' + i as u8;
+                    l += 1;
+                    out[l] = b' ';
+                    l += 1;
+                    out[l..l + cl].copy_from_slice(&cand[..cl]);
+                    l += cl;
+                    out[l] = b'\n';
+                    l += 1;
+                }
+            }
+            write_fd(1, &out[..l]);
+            pinyin_close();
+        }
+        return 0;
+    }
+
     if !selftest_path.is_null() {
-        let ok = selftest(selftest_path);
+        let ok = match selftest_mode {
+            1 => selftest_help(selftest_path),
+            2 => selftest_ime(selftest_path),
+            _ => selftest(selftest_path),
+        };
         return if ok { 0 } else { 1 };
     }
 

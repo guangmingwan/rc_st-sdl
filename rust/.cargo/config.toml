@@ -6,8 +6,12 @@ rustflags = [
   "-C", "link-arg=-static",
   "-C", "link-arg=-no-pie",
   "-C", "link-arg=-Wl,-Bstatic",
+  "-C", "link-arg=-Wl,--start-group",
   "-C", "link-arg=-lc",
+  "-C", "link-arg=-lstdc++",
   "-C", "link-arg=-lgcc",
+  "-C", "link-arg=-lgcc_eh",
+  "-C", "link-arg=-Wl,--end-group",
   "-C", "link-arg=-Wl,-Bdynamic",
 ]
 
