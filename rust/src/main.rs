@@ -3801,17 +3801,21 @@ static mut EXE_DIR_LEN: usize = 0;
 
 fn queue_key() -> libc::key_t {
     unsafe {
-        let mut stbuf: libc::stat = core::mem::zeroed();
-        if libc::stat(b"st-sdl\0".as_ptr() as *const c_char, &mut stbuf) != 0 {
-            return -1;
-        }
-        let dev = stbuf.st_dev as u32;
-        let ino = stbuf.st_ino as u32;
-        (((1u32 & 0xff) << 24) | ((dev & 0xff) << 16) | (ino & 0xffff)) as libc::key_t
+        libc::ftok(b"/tmp/st-sdl\0".as_ptr() as *const c_char, 1)
     }
 }
 
 unsafe fn queue_create() -> c_int {
+    /* ftok() needs the marker file to exist; both st and the preload library
+     * use the same absolute path /tmp/st-sdl. */
+    let fd = libc::open(
+        b"/tmp/st-sdl\0".as_ptr() as *const c_char,
+        libc::O_WRONLY | libc::O_CREAT,
+        0o666 as libc::c_uint,
+    );
+    if fd >= 0 {
+        libc::close(fd);
+    }
     let key = queue_key();
     if key < 0 {
         return -1;
@@ -3982,6 +3986,10 @@ unsafe fn exec_sh() -> ! {
         if !p.pw_dir.is_null() {
             home_ptr = p.pw_dir;
         }
+    }
+    let envhome = libc::getenv(b"HOME\0".as_ptr() as *const c_char);
+    if !envhome.is_null() && *envhome != 0 {
+        home_ptr = envhome;
     }
     libc::chdir(home_ptr);
     libc::setenv(

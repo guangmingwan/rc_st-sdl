@@ -1,7 +1,7 @@
 #ifndef __MSG_QUEUE__
 #define __MSG_QUEUE__
 
-#define QUEUE_NAME "st-sdl"
+#define QUEUE_NAME "/tmp/st-sdl"
 #define QUEUE_ID 1
 
 typedef struct {

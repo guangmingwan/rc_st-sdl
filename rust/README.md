@@ -41,10 +41,15 @@ Implemented so far:
 - Font switching (Ctrl+Alt+F): unicode 8x16 (100x30) <-> console 6x11
   (133x43) <-> embedded 6x8 (133x60); dynamic grid resize preserving
   content, PTY winsize update, overlays use the active font
-- libst-preload.so handoff: SysV message queue (same key/ABI as C) so an
-  SDL child launched inside the terminal can ask it to release the
-  framebuffer and restore it afterwards; LD_PRELOAD is set for children
+- libst-preload.so handoff: SysV message queue (key from ftok("/tmp/st-sdl",1),
+  the same marker file is created by st and used by the rebuilt preload
+  library) so an SDL child launched inside the terminal can ask it to
+  release the framebuffer and restore it afterwards; LD_PRELOAD is set for
+  children
 - `--selftest-font BMP` renders the console 6x11 font test page
+
+The GMenuNX "终端" entry now runs `st-rust`; the C `st` binary (rebuilt with
+the fixed preload queue path) is kept as a fallback.
 
 Not ported yet:
 
