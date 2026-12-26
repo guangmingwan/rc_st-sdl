@@ -4575,6 +4575,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
             }
         }
         if pfds[1].revents & libc::POLLIN != 0 {
+            let mut got_key = false;
             loop {
                 let mut ev = InputEvent {
                     sec: 0,
@@ -4595,7 +4596,12 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
                 }
                 if ev.typ == EV_KEY {
                     handle_key_event(ev.code, ev.value);
+                    got_key = true;
                 }
+            }
+            /* IME/help/font changes are local: redraw even without PTY output. */
+            if got_key {
+                need_render = true;
             }
         }
         if need_render {
