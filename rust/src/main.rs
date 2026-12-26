@@ -3641,7 +3641,9 @@ fn emit_key_normal(code: u16, shift: bool, ctrl: bool, alt: bool) {
                         buf[l] = c;
                         l += 1;
                     }
-                    buf[l] = b'1'
+                    /* xterm modifier parameter: 1 + shift + 2*alt + 4*ctrl
+                     * (e.g. Ctrl+Left -> ESC[1;5D, Alt+Left -> ESC[1;3D). */
+                    buf[l] = b'0'
                         + (1 + if shift { 1 } else { 0 }
                             + if alt { 2 } else { 0 }
                             + if ctrl { 4 } else { 0 });
