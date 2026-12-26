@@ -2028,6 +2028,7 @@ fn tputc(c: u8) {
                  * bytes) instead of dumping the rest onto the screen. Long
                  * sequences (systemd OSC 3008 context, OSC 7 cwd, ...) are
                  * common in modern shell prompts. */
+                return;
             }
             EscState::OscEsc => {
                 if c == b'\\' {
@@ -2036,6 +2037,7 @@ fn tputc(c: u8) {
                 } else {
                     s.esc = EscState::Osc;
                 }
+                return;
             }
             EscState::Str => {
                 if c == 0x1b {
@@ -2043,6 +2045,7 @@ fn tputc(c: u8) {
                 } else if c == 0x07 {
                     s.esc = EscState::Ground;
                 }
+                return;
             }
             EscState::StrEsc => {
                 if c == b'\\' {
@@ -2050,6 +2053,7 @@ fn tputc(c: u8) {
                 } else {
                     s.esc = EscState::Str;
                 }
+                return;
             }
         }
 
